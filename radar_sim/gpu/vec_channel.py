@@ -10,6 +10,11 @@ import torch
 from typing import Optional
 
 from ..constants import SPEED_OF_LIGHT, BOLTZMANN, STANDARD_NOISE_TEMP, DEG2RAD
+from .env_effects import (
+    atmospheric_attenuation_db,
+    multipath_propagation_factor,
+    clutter_power_dbm,
+)
 
 
 @wp.kernel
@@ -66,6 +71,12 @@ class VecChannel:
         num_envs: int = 10, n_radars: int = 4,
         n_elem: int = 625, n_samples: int = 20000,
         noise_figure_db: float = 5.0, device: str = "cuda",
+        enable_multipath: bool = True,
+        enable_clutter: bool = True,
+        enable_atmospheric: bool = True,
+        rain_rate_mmhr: float = 0.0,
+        terrain_type: str = "rural",
+        antenna_height_m: float = 15.0,
     ):
         self.fc = fc
         self.bandwidth = bandwidth
@@ -76,6 +87,14 @@ class VecChannel:
         self.n_elem = n_elem
         self.n_samples = n_samples
         self.device = device
+        # Environmental effect toggles & parameters
+        self.enable_multipath = enable_multipath
+        self.enable_clutter = enable_clutter
+        self.enable_atmospheric = enable_atmospheric
+        self.rain_rate_mmhr = rain_rate_mmhr
+        self.terrain_type = terrain_type
+        self.antenna_height_m = antenna_height_m
+        self.range_res = SPEED_OF_LIGHT / (2.0 * bandwidth)  # range resolution (m)
 
         noise_power_dbm = (
             10 * np.log10(BOLTZMANN * STANDARD_NOISE_TEMP * 1000)
@@ -100,7 +119,7 @@ class VecChannel:
         self, radar_pos: torch.Tensor, radar_vel: torch.Tensor,
         tgt_pos: torch.Tensor, tgt_vel: torch.Tensor,
         tx_power_w: float = 1.0, rcs_dbsm: float = 20.0,
-        array_directivity_db: float = 44.0, system_loss_db: float = 3.0,
+        array_directivity_db: float = 33.0, system_loss_db: float = 3.0,
         n_elem: int = 625,
         beam_az: Optional[torch.Tensor] = None,
         beam_el: Optional[torch.Tensor] = None,
@@ -187,11 +206,41 @@ class VecChannel:
             - 40.0 * torch.log10(distance)                  # R⁴ term
             - system_loss_db                                # Lsys
         )
+
+        # --- Multipath propagation factor (two-ray) ---
+        # At low grazing angles, ground reflection creates interference nulls.
+        # Applied as a power factor (dB): 10·log10(|F|²)
+        if self.enable_multipath:
+            mp_factor = multipath_propagation_factor(
+                radar_pos, tgt_pos, self.wavelength,
+            )  # [E, R] power ratio
+            rx_power_dbm = rx_power_dbm + 10.0 * torch.log10(mp_factor.clamp(min=1e-6))
+
+        # --- Atmospheric attenuation (gaseous + rain) ---
+        # Two-way path loss from O₂/H₂O absorption and rain scattering.
+        if self.enable_atmospheric:
+            atm_loss_db = atmospheric_attenuation_db(
+                distance, self.fc, self.rain_rate_mmhr,
+            )  # [E, R] dB (two-way)
+            rx_power_dbm = rx_power_dbm - atm_loss_db
+
         rx_power_w = 10.0 ** ((rx_power_dbm - 30.0) / 10.0)
         # Per-element voltage gain for ELDA: sqrt(Pr_beam / N_elem)
         gain_linear = torch.sqrt((rx_power_w / n_elem).clamp(min=0.0))
 
-        return delay_samples, doppler_hz, gain_linear
+        # --- Ground clutter power (for SNR / detection realism) ---
+        # Clutter competes with target at low grazing angles. Returned so the
+        # receiver can compute signal-to-clutter ratio alongside SNR.
+        clutter_dbm = None
+        if self.enable_clutter:
+            clutter_dbm = clutter_power_dbm(
+                radar_pos, tgt_pos, tx_power_w, array_directivity_db,
+                self.wavelength, self.bandwidth, self.range_res,
+                terrain_type=self.terrain_type,
+                antenna_height_m=self.antenna_height_m,
+            )  # [E, R] dBm
+
+        return delay_samples, doppler_hz, gain_linear, clutter_dbm
 
     def apply_batch(
         self, signal: torch.Tensor,
@@ -271,7 +320,7 @@ class VecChannel:
         tx_vel: torch.Tensor = None,
         rx_vel: torch.Tensor = None,
         tx_power_w: float = 1.0,
-        directivity_db: float = 44.0,
+        directivity_db: float = 33.0,
         system_loss_db: float = 3.0,
         beam_az: Optional[torch.Tensor] = None,
         beam_el: Optional[torch.Tensor] = None,

@@ -66,6 +66,7 @@ def load_config(path: str) -> dict:
 def create_env(config: dict) -> MFARVecEnv:
     """Create MFARVecEnv from config."""
     env_cfg = config.get("env", {})
+    league_cfg = config.get("league", {})
     return MFARVecEnv(
         num_envs=env_cfg.get("num_envs", 4),
         n_radars=env_cfg.get("n_radars", 4),
@@ -77,6 +78,13 @@ def create_env(config: dict) -> MFARVecEnv:
         tx_power_w=env_cfg.get("tx_power_w", 1.0),
         cpi_preallocate=env_cfg.get("cpi_preallocate", True),
         speed_ms=env_cfg.get("speed_ms", 244.4),
+        max_steps=league_cfg.get("max_steps_per_episode", 3000),
+        antenna_height_m=env_cfg.get("antenna_height_m", 15.0),
+        cruise_altitude_m=env_cfg.get("cruise_altitude_m", 150.0),
+        asymmetric_deploy=env_cfg.get("asymmetric_deploy", False),
+        enable_clutter=env_cfg.get("enable_clutter", True),
+        enable_multipath=env_cfg.get("enable_multipath", True),
+        rain_rate_mmhr=env_cfg.get("rain_rate_mmhr", 0.0),
     )
 
 

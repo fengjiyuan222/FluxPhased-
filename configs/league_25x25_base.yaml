@@ -15,7 +15,12 @@ league:
   pfsp_temperature: 1.0
   exploiter_reset_prob: 0.1
   episodes_per_training: 100  # reduced from 1000 for 25×25
-  max_steps_per_episode: 2000  # increased: CRC delay + 600-step flight needs more time
+  # max_steps: with realistic missile speed (244.4 m/s) and 15km engagement,
+  # flight time ≈ 61s. Each CPI (32 pulses × 0.1ms PRI = 3.2ms) is one step,
+  # so ~19000 steps would be needed for full flight — too long for RL.
+  # Instead, each env step represents a longer dwell (multi-CPI batch) so the
+  # missile advances realistically while keeping episode length tractable.
+  max_steps_per_episode: 3000
   # alpha_schedule: "linear"  # linear|log|adaptive — TeamCritic trust curve
 
   mutation:
@@ -69,6 +74,7 @@ reward_shaping:
   missile_guidance_weight: 0.02   # NEW: reward for missile approaching target
   snr_threshold_db: 10.0
   urgency_penalty: -0.05          # stepped up from -0.01 for Commander launch signal
+  emcon_penalty: -0.01            # ARM vulnerability: penalize emitting under missile threat
   team_reward_weight: 0.1         # w1: Σ(all_radar_rewards) in R_team
   team_kill_weight: 1.0           # w2: kill/death bonus in R_team
 
@@ -81,9 +87,22 @@ env:
   cols: 25
   num_envs: 4               # reduced from 8: 2000 steps + HPEDF adversarial needs more VRAM
   n_radars: 4
-  pulses_per_cpi: 4
+  pulses_per_cpi: 32        # restored from 4: realistic MFAR needs 16-128 pulses for Doppler resolution
   fft_size: 64
   device: "cuda"
-  tx_power_w: 1.0
-  cpi_preallocate: false  # streaming FFT saves ~18 GB VRAM for 25×25
-  speed_ms: 62500.0  # ~25 m/step (0.4ms CPI) → 15km in ~600 steps (vs 153k at 244.4 m/s)
+  tx_power_w: 50000.0        # restored to RFConfig default: realistic MFAR average power (50 kW)
+  cpi_preallocate: false     # streaming FFT saves ~18 GB VRAM for 25×25
+  # Realistic cruise-missile speed (~0.7 Mach, Tomahawk-class). Training
+  # throughput is preserved by the larger dt per CPI step (see max_steps_per_episode).
+  speed_ms: 244.4
+  # Antenna height (m): ground-based MFAR mast. Enables elevation modeling.
+  antenna_height_m: 15.0
+  # Cruise-missile flight altitude (m): low-altitude terrain-following.
+  cruise_altitude_m: 150.0
+  # Asymmetric deployment: Red (defender) compact, Blue (attacker) spread.
+  # Reflects real-world force postures (defender concentrates, attacker disperses).
+  asymmetric_deploy: true
+  # Environmental effects (clutter, multipath, atmospheric attenuation)
+  enable_clutter: true
+  enable_multipath: true
+  rain_rate_mmhr: 0.0          # 0 = clear sky; set 4.0 for light rain, 25.0 for heavy

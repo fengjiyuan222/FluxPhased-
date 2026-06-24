@@ -192,7 +192,7 @@ class RadarSimVecEnv:
             self._buf_rx_signal.zero_()
 
             for t_idx in range(self.n_targets):
-                delay_s, doppler_hz, gain = self.channel.compute_params_batch(
+                delay_s, doppler_hz, gain, _clutter = self.channel.compute_params_batch(
                     self.radar_pos, self.radar_vel,
                     self.target_pos[:, t_idx], self.target_vel[:, t_idx],
                     tx_power_w=self.tx_power_w,

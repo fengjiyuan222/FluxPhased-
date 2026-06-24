@@ -43,7 +43,10 @@ class RFConfig:
 
 @dataclass
 class CPIConfig:
-    prf: float = 10.0e3
+    # PRF lowered from 10 kHz to 5 kHz: unambiguous range = c/(2*PRF) = 30 km,
+    # covering the 20 km battlefield diagonal (28.3 km). At 10 kHz the range
+    # ambiguity was 15 km, causing distant targets to wrap.
+    prf: float = 5.0e3
     pulses_per_cpi: int = 32
 
     @property
@@ -101,6 +104,7 @@ class RewardConfig:
     urgency_penalty: float = -0.01
     radar_kill_share: float = 1.0
     radar_death_share: float = -1.0
+    emcon_penalty: float = -0.01  # ARM vulnerability penalty when emitting under missile threat
 
 
 @dataclass

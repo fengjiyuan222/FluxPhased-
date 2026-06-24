@@ -47,6 +47,7 @@ class VecMissile:
         rcs_tail_dbsm: float = 3.0,
         swerling_model: int = 3,
         device: str = "cuda",
+        cruise_altitude_m: float = 150.0,
     ):
         self.num_envs = num_envs
         self.n_teams = n_teams
@@ -59,6 +60,9 @@ class VecMissile:
         self.rcs_tail_dbsm = rcs_tail_dbsm
         self.swerling_model = swerling_model
         self.device = device
+        # Cruise altitude: low-altitude terrain-following flight (~150 m).
+        # Enables realistic elevation geometry and multipath/clutter effects.
+        self.cruise_altitude_m = cruise_altitude_m
 
         # Quadratic interpolation coefficients for RCS(aspect_angle)
         # c = cos_aspect ∈ [-1, 1]: -1=nose-on, 0=broadside, +1=tail-on
@@ -99,7 +103,11 @@ class VecMissile:
         if new_envs.numel() == 0:
             return
         self.missile_pos[new_envs, team_idx] = start_pos[:new_envs.shape[0]].to(dev)
+        # Cruise at realistic low altitude (terrain-following).
+        self.missile_pos[new_envs, team_idx, 2] = self.cruise_altitude_m
         self.target_pos[new_envs, team_idx] = target_pos[:new_envs.shape[0]].to(dev)
+        # Target z = antenna height (radar is on the ground/mast).
+        self.target_pos[new_envs, team_idx, 2] = 0.0
         self.missile_vel[new_envs, team_idx] = 0.0
         self.in_flight[new_envs, team_idx] = True
         self.launched[new_envs, team_idx] = True

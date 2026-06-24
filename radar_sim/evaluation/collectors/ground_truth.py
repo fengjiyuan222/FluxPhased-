@@ -69,7 +69,7 @@ class GroundTruthComputer:
         all_snr = []
 
         for t in range(n_targets):
-            delay_s, doppler_hz, gain_linear = self.channel.compute_params_batch(
+            delay_s, doppler_hz, gain_linear, _clutter = self.channel.compute_params_batch(
                 radar_pos, radar_vel,
                 target_pos[:, t], target_vel[:, t],
                 tx_power_w=env.tx_power_w,

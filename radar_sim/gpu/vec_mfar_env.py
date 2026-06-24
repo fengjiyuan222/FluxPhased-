@@ -71,6 +71,17 @@ class MFARVecEnv:
         rx_beamforming: bool = True,  # coherently combine elements on RX (+28dB SNR)
         reset_config: dict = None,
         reward_config: dict = None,
+        # Realistic 3D geometry & sensor uncertainty
+        antenna_height_m: float = 15.0,
+        cruise_altitude_m: float = 150.0,
+        array_directivity_db: float = 33.0,
+        # Asymmetric deployment: per-team spread/offset overrides (None = symmetric)
+        asymmetric_deploy: bool = False,
+        # Atmospheric / environmental
+        rain_rate_mmhr: float = 0.0,   # 0 = clear sky
+        enable_multipath: bool = True,
+        enable_clutter: bool = True,
+        max_steps: int = 3000,
     ):
         self.num_envs = num_envs
         self.n_radars = n_radars
@@ -117,6 +128,11 @@ class MFARVecEnv:
             num_envs=num_envs, n_radars=n_radars,
             n_elem=N, n_samples=S, device=device,
             noise_figure_db=noise_figure_db,
+            enable_multipath=enable_multipath,
+            enable_clutter=enable_clutter,
+            enable_atmospheric=True,
+            rain_rate_mmhr=rain_rate_mmhr,
+            antenna_height_m=antenna_height_m,
         )
         self.interference = VecInterference(
             fc=fc, bandwidth=bandwidth, rows=rows, cols=cols,
@@ -218,7 +234,18 @@ class MFARVecEnv:
             red_launch_pos=red_launch_pos,
             blue_launch_pos=blue_launch_pos,
             reward_config=reward_config,
+            array_directivity_db=array_directivity_db,
+            antenna_height_m=antenna_height_m,
+            cruise_altitude_m=cruise_altitude_m,
+            max_steps=max_steps,
         )
+        # Store 3D geometry & environment flags for use in reset()/step()
+        self.antenna_height_m = antenna_height_m
+        self.cruise_altitude_m = cruise_altitude_m
+        self.asymmetric_deploy = asymmetric_deploy
+        self.rain_rate_mmhr = rain_rate_mmhr
+        self.enable_multipath = enable_multipath
+        self.enable_clutter = enable_clutter
 
     @property
     def state_dim(self) -> int:
@@ -280,14 +307,27 @@ class MFARVecEnv:
         tgt_dist_range = rc.get('target_distance_max', 15000.0) - tgt_dist_min
         tgt_vel_range = rc.get('target_velocity_range', 30.0)
 
+        # Asymmetric deployment: Red (defender) is more compact, Blue (attacker)
+        # is more spread out — reflects real-world force postures.
+        team_spread_x = [pos_spread_x, pos_spread_x]
+        team_spread_y = [pos_spread_y, pos_spread_y]
+        team_y_offset = [y_offset, y_offset]
+        if self.asymmetric_deploy:
+            # Red (team 0): compact defensive cluster, closer to center
+            team_spread_x = [pos_spread_x * 0.5, pos_spread_x * 1.2]
+            team_spread_y = [pos_spread_y * 0.5, pos_spread_y * 1.2]
+            team_y_offset = [y_offset * 0.7, y_offset * 1.3]
+
         for t in range(self.n_teams):
             r_start = t * r_per_team
             r_end = r_start + r_per_team
             n_r = r_end - r_start
-            y_center = (t * 2 - 1) * y_offset
-            self.radar_pos[env_ids, r_start:r_end, 0] = (torch.rand(E, n_r, device=dev) - 0.5) * pos_spread_x
-            self.radar_pos[env_ids, r_start:r_end, 1] = y_center + (torch.rand(E, n_r, device=dev) - 0.5) * pos_spread_y
-            self.radar_pos[env_ids, r_start:r_end, 2] = 0.0
+            y_center = (t * 2 - 1) * team_y_offset[t]
+            self.radar_pos[env_ids, r_start:r_end, 0] = (torch.rand(E, n_r, device=dev) - 0.5) * team_spread_x[t]
+            self.radar_pos[env_ids, r_start:r_end, 1] = y_center + (torch.rand(E, n_r, device=dev) - 0.5) * team_spread_y[t]
+            # Realistic antenna height: ground-based MFAR mast (~15 m).
+            # Previously forced to 0.0, preventing elevation modeling.
+            self.radar_pos[env_ids, r_start:r_end, 2] = self.antenna_height_m
 
         self.radar_vel[env_ids] = (torch.rand(E, self.n_radars, 3, device=dev) - 0.5) * vel_range
         self.radar_heading[env_ids] = torch.rand(E, self.n_radars, device=dev) * hdg_range
@@ -446,9 +486,16 @@ class MFARVecEnv:
         bw_az = float(np.degrees(_bw_rad(self.cols)))
         bw_el = float(np.degrees(_bw_rad(self.rows)))
 
+        # Health-dependent effective transmit power: damaged radars radiate
+        # less power (health² approximates aperture + amplifier degradation).
+        # This couples the battlefield health system to the RF simulation.
+        # Applied as a per-radar gain scale factor (gain ∝ sqrt(Pt)).
+        health = self.battlefield.health  # [E, R]
+        health_gain_scale = health.clamp(min=0.0)  # sqrt(Pt_eff/Pt) = health
+
         static_params = []
         for t_idx in range(self.n_targets):
-            delay_s, doppler_hz, gain = self.channel.compute_params_batch(
+            delay_s, doppler_hz, gain, _clutter = self.channel.compute_params_batch(
                 self.radar_pos, self.radar_vel,
                 self.target_pos[:, t_idx], self.target_vel[:, t_idx],
                 tx_power_w=self.tx_power_w,
@@ -459,14 +506,14 @@ class MFARVecEnv:
                 array_rotation=self.array_rotation,
                 bw_az_deg=bw_az, bw_el_deg=bw_el,
             )
-            static_params.append((delay_s, doppler_hz, gain))
+            static_params.append((delay_s, doppler_hz, gain * health_gain_scale))
 
         # Detect-specific channel params for beam accuracy reward.
         # Uses detect_beam_az/detect_beam_el (mean of detect-element beams)
         # instead of global avg_az/avg_el (diluted by all tasks).
         detect_channel_params = None
         if self.n_targets > 0:
-            _dd, _dp, _dg = self.channel.compute_params_batch(
+            _dd, _dp, _dg, _dc = self.channel.compute_params_batch(
                 self.radar_pos, self.radar_vel,
                 self.target_pos[:, 0], self.target_vel[:, 0],
                 tx_power_w=self.tx_power_w,
@@ -491,7 +538,7 @@ class MFARVecEnv:
                 continue
             m_pos = missile.missile_pos[:, team_idx]
             m_vel = missile.missile_vel[:, team_idx]
-            delay_s, doppler_hz, gain = self.channel.compute_params_batch(
+            delay_s, doppler_hz, gain, _clutter = self.channel.compute_params_batch(
                 self.radar_pos, self.radar_vel, m_pos, m_vel,
                 tx_power_w=self.tx_power_w,
                 rcs_dbsm=missile.rcs_dbsm,
@@ -683,9 +730,11 @@ class MFARVecEnv:
         )
 
         # --- Phase 6: Missile physics + kill check ---
+        # ARM guidance: missiles home in on emitting enemy radars (EMCON threat)
+        self.battlefield.process_arm_guidance(task_ids, self.radar_pos)
         dt = self.pri * self.n_pulses
-        kills = self.battlefield.step_missiles(dt, self.radar_pos)
-        self.battlefield.update_alive(kills)
+        kills, damage = self.battlefield.step_missiles(dt, self.radar_pos)
+        self.battlefield.update_alive(kills, damage)
         dones, winners = self.battlefield.check_win()
         rewards = self.battlefield.compute_rewards(kills, dones, winners)
 
@@ -694,9 +743,48 @@ class MFARVecEnv:
         # --- Phase 7: Assemble state ---
         state = self._assemble_state(spectrum, comm_data, recon_intel)
 
+        # --- Phase 7.5: Commander sensor-uncertainty detection mask ---
+        # A team "detects" the enemy when at least one of its radars is running
+        # a detect task AND the SNR for enemy-radar illumination exceeds a
+        # detection threshold (~13 dB, typical Pd=0.9/Pfa=1e-6 for Swerling 3).
+        # Health degradation reduces effective transmit power, lowering SNR.
+        detection_mask = torch.zeros(E, self.n_teams, dtype=torch.bool, device=dev)
+        has_detect_per_radar = (task_ids == 1).any(dim=-1)  # [E, R]
+        wavelength = self.array.wavelength
+        # Precompute dB constants (scalar)
+        pt_dbm = 10.0 * np.log10(self.tx_power_w * 1000.0)
+        g_db = self.array.directivity_db
+        sigma_enemy_dbsm = 10.0  # enemy radar vehicle RCS estimate
+        # noise floor dBm (already includes noise figure)
+        noise_dbm = 10.0 * np.log10(self.channel.noise_power_linear * 1000.0)
+        det_threshold_db = 13.0
+        r_per_team = R // self.n_teams
+        for t in range(self.n_teams):
+            enemy_t = 1 - t
+            own_idx = self.battlefield.team_radar_indices[t]
+            enemy_idx = self.battlefield.team_radar_indices[enemy_t]
+            own_pos = self.radar_pos[:, own_idx]      # [E, n_own, 3]
+            enemy_pos = self.radar_pos[:, enemy_idx]  # [E, n_enemy, 3]
+            # Range matrix [E, n_own, n_enemy]
+            rel = enemy_pos.unsqueeze(1) - own_pos.unsqueeze(2)
+            dist = rel.norm(dim=-1).clamp(min=1.0)
+            # Health-scaled effective Pt: Pt_eff = Pt * health  → +10log10(health)
+            own_health = self.battlefield.health[:, own_idx]  # [E, n_own]
+            pt_eff_dbm = pt_dbm + 10.0 * torch.log10(own_health.clamp(min=1e-3).unsqueeze(-1))
+            # Radar equation (dB): Pr = Pt + 2G + σ + 20log10(λ) - 30log10(4π) - 40log10(R)
+            pr_dbm = (pt_eff_dbm + 2.0 * g_db + sigma_enemy_dbsm
+                      + 20.0 * np.log10(wavelength)
+                      - 30.0 * np.log10(4.0 * np.pi)
+                      - 40.0 * torch.log10(dist))
+            snr_db = pr_dbm - noise_dbm
+            # Detectable if SNR > threshold AND radar has detect-task elements
+            team_has_detect = has_detect_per_radar[:, own_idx].unsqueeze(-1)  # [E, n_own, 1]
+            detectable = (snr_db > det_threshold_db) & team_has_detect
+            detection_mask[:, t] = detectable.any(dim=(1, 2))
+
         if radar_latents is not None:
             commander_obs = self.battlefield.get_commander_observation(
-                self.radar_pos, radar_latents,
+                self.radar_pos, radar_latents, detection_mask,
             )
         else:
             commander_obs = torch.zeros(
