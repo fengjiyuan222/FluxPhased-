@@ -7,7 +7,7 @@ Simulation IS ground truth — no physical calibration needed.
 import numpy as np
 import torch
 
-SPEED_OF_LIGHT = 299792458.0
+from ...constants import SPEED_OF_LIGHT
 
 
 class GroundTruthComputer:

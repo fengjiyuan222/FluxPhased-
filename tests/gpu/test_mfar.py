@@ -8,10 +8,8 @@ Validates:
   5. Waveform library: all types generate valid signals
   6. Backward compatibility: original vec_env tests still pass
 """
-import sys, os, time, gc
+import time, gc
 import numpy as np
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 import torch
 import warp as wp

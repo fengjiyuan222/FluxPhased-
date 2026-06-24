@@ -12,10 +12,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from ..config import ArrayGeometry
-
-
-SPEED_OF_LIGHT = 299792458.0
-DEG2RAD = np.pi / 180.0
+from ..constants import SPEED_OF_LIGHT, DEG2RAD, build_element_grid
 
 
 class PhasedArray:
@@ -46,16 +43,9 @@ class PhasedArray:
     def _build_element_grid(self):
         """Build 625-element grid positions in meters."""
         rows, cols = self.geom.rows, self.geom.cols
-        dx_m = self.geom.dx_wl * self._wavelength
-        dy_m = self.geom.dy_wl * self._wavelength
-
-        # Center the array at origin
-        x_center = (cols - 1) * dx_m / 2.0
-        y_center = (rows - 1) * dy_m / 2.0
-
-        x_pos = np.arange(cols) * dx_m - x_center
-        y_pos = np.arange(rows) * dy_m - y_center
-        X, Y = np.meshgrid(x_pos, y_pos)
+        X, Y = build_element_grid(
+            rows, cols, self.geom.dx_wl, self.geom.dy_wl, self._wavelength,
+        )
         self._elem_x = X.ravel()  # 625 elements
         self._elem_y = Y.ravel()
         self._elem_z = np.zeros_like(self._elem_x)

@@ -10,8 +10,7 @@ import warp as wp
 import torch
 from typing import Optional, Tuple
 
-SPEED_OF_LIGHT = 299792458.0
-BOLTZMANN = 1.380649e-23
+from ..constants import SPEED_OF_LIGHT, BOLTZMANN
 
 
 @wp.kernel

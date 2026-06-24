@@ -8,9 +8,7 @@ from typing import Optional, Tuple
 import numpy as np
 from numpy.typing import NDArray
 
-
-SPEED_OF_LIGHT = 299792458.0
-BOLTZMANN = 1.380649e-23  # J/K
+from ..constants import SPEED_OF_LIGHT, BOLTZMANN
 
 
 def free_space_path_loss(distance_m: float, frequency_hz: float) -> float:

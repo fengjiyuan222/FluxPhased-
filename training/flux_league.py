@@ -14,8 +14,6 @@ import os
 import time
 import torch
 import numpy as np
-import functools
-import builtins
 from typing import Dict, Optional
 
 try:
@@ -24,7 +22,9 @@ try:
 except ImportError:
     WANDB_AVAILABLE = False
 
-print = functools.partial(builtins.print, flush=True)
+from radar_sim.logging_utils import get_logger
+
+logger = get_logger(__name__)
 
 from .ppo.actor_critic import create_team_policy, TeamCritic, build_team_state
 from .ppo.ppo_trainer import TeamPPOTrainer
@@ -245,7 +245,7 @@ class FluxLeague:
         t0 = time.time()
 
         # Step 1: Evaluate payoff matrix
-        print(f"[League] Iteration {self.iteration}: Evaluating payoff matrix...")
+        logger.info(f"[League] Iteration {self.iteration}: Evaluating payoff matrix...")
         self.payoff.evaluate_all(env, {**self.trainers, **self.mutant_trainers})
 
         # Step 2: Compute meta-strategies
@@ -273,7 +273,7 @@ class FluxLeague:
             nc = nash_conv(payoff_mat, sigma)
             H_task = task_fingerprint_entropy(sigma, F)
             eff_K = effective_population_size(sigma)
-            print(
+            logger.info(
                 f"  Team {team} sigma={sigma.round(3)} "
                 f"NashConv={nc:.4f} H_task={H_task:.3f} effK={eff_K:.2f}"
             )
@@ -354,7 +354,7 @@ class FluxLeague:
 
             # Train against opponent
             opp_id = opponents[0]
-            print(f"  Training {record.role} (team {record.team}, {policy_id}) "
+            logger.info(f"  Training {record.role} (team {record.team}, {policy_id}) "
                   f"against {opp_id}...")
             train_metrics = self._train_against(env, trainer, opp_id, policy_id)
             metrics[f"{policy_id}_train"] = train_metrics
@@ -376,7 +376,7 @@ class FluxLeague:
 
         elapsed = time.time() - t0
         metrics["elapsed_s"] = elapsed
-        print(f"[League] Iteration {self.iteration} complete in {elapsed:.1f}s")
+        logger.info(f"[League] Iteration {self.iteration} complete in {elapsed:.1f}s")
 
         # Alpha/beta scheduling
         # alpha: 0 → 1 over training (gradually trust team critic)
@@ -413,8 +413,8 @@ class FluxLeague:
         metrics["alpha"] = self.alpha
         metrics["beta_kl"] = self.beta_kl
         metrics["alpha_schedule"] = self.alpha_schedule
-        print(f"[League] alpha={self.alpha:.3f} (schedule={self.alpha_schedule}) "
-              f"beta_kl={self.beta_kl:.3f}", flush=True)
+        logger.info(f"[League] alpha={self.alpha:.3f} (schedule={self.alpha_schedule}) "
+              f"beta_kl={self.beta_kl:.3f}")
 
         # WandB: alpha/beta schedule
         if WANDB_AVAILABLE and wandb.run is not None:
@@ -511,7 +511,7 @@ class FluxLeague:
                 try:
                     result = env.step(actions=actions, commander_actions=commander_actions)
                 except Exception:
-                    print(f"ERROR in env.step at ep={ep} step={step}:", flush=True)
+                    logger.error(f"ERROR in env.step at ep={ep} step={step}:")
                     import traceback
                     traceback.print_exc()
                     raise
@@ -546,11 +546,10 @@ class FluxLeague:
                     if in_flight_ct > 0:
                         dists = m.missile_pos[m.in_flight].norm(dim=-1)
                         mn, mx = dists.min().item(), dists.max().item()
-                        print(f"    [missile] step={step} in_flight={in_flight_ct} "
-                              f"pos_range=[{mn:.0f}, {mx:.0f}]m", flush=True)
+                        logger.info(f"    [missile] step={step} in_flight={in_flight_ct} "
+                              f"pos_range=[{mn:.0f}, {mx:.0f}]m")
                     else:
-                        print(f"    [missile] step={step} in_flight=0 — NO MISSILES!",
-                              flush=True)
+                        logger.info(f"    [missile] step={step} in_flight=0 — NO MISSILES!")
                     # ──────────────────────────────────
                     if WANDB_AVAILABLE and wandb.run is not None:
                         prefix = f"train_live/{record.role}_team{record.team}"
@@ -580,15 +579,14 @@ class FluxLeague:
             # Per-episode completion: step count tells us if missiles are flying
             ended_naturally = step + 1 < self.max_steps_per_episode
             status = "kill" if ended_naturally else "timeout"
-            print(f"    ep {episodes}/{self.episodes_per_training}  "
+            logger.info(f"    ep {episodes}/{self.episodes_per_training}  "
                   f"steps={step + 1} {status}  wr={wr:.2f}  "
-                  f"avg_r={avg_r:.4f}", flush=True)
+                  f"avg_r={avg_r:.4f}")
 
             # Terminal progress every 5 episodes (more detailed summary)
             if episodes % 5 == 0:
-                print(f"    ── ep {episodes}/{self.episodes_per_training}  "
-                      f"wr={wr:.2f}  avg_r={avg_r:.4f}",
-                      flush=True)
+                logger.info(f"    ── ep {episodes}/{self.episodes_per_training}  "
+                      f"wr={wr:.2f}  avg_r={avg_r:.4f}")
 
             # WandB update every episode
             if WANDB_AVAILABLE and wandb.run is not None:
@@ -636,7 +634,7 @@ class FluxLeague:
         if record.parent_id and record.parent_id in self.pool.policies:
             parent = self.pool.policies[record.parent_id]
             if os.path.exists(parent.checkpoint_path):
-                print(f"  Resetting {policy_id} to parent checkpoint")
+                logger.info(f"  Resetting {policy_id} to parent checkpoint")
                 trainer.load(parent.checkpoint_path)
 
     def _generate_mutants(self) -> list:
@@ -733,16 +731,15 @@ class FluxLeague:
                     self.mutant_trainers[mutant_id] = mutant_trainer
                     mutant_ids.append(mutant_id)
 
-                    print(
+                    logger.info(
                         f"  [mutant] Created {mutant_id} from {base_policy_id} "
                         f"(team={team}, wr={wr:.3f}, eps={epsilon}, "
-                        f"{mutant_idx + 1}/{n_mutants})",
-                        flush=True,
+                        f"{mutant_idx + 1}/{n_mutants})"
                     )
 
         if mutant_ids:
-            print(f"[League] Generated {len(mutant_ids)} mutant policies "
-                  f"in iteration {self.iteration}", flush=True)
+            logger.info(f"[League] Generated {len(mutant_ids)} mutant policies "
+                  f"in iteration {self.iteration}")
         return mutant_ids
 
     def pretrain_critic(self, data: dict, n_epochs: int = 50, batch_size: int = 256):
@@ -764,8 +761,8 @@ class FluxLeague:
         returns = data["returns"].to(self.device)
         priv = data["privileged_infos"].to(self.device)
 
-        print(f"\n[CriticPretrain] Pre-training critics on {obs.shape[0]} transitions "
-              f"({n_epochs} epochs)...", flush=True)
+        logger.info(f"\n[CriticPretrain] Pre-training critics on {obs.shape[0]} transitions "
+              f"({n_epochs} epochs)...")
 
         # Pre-train each trainer's critic heads
         for policy_id, trainer in self.trainers.items():
@@ -816,9 +813,8 @@ class FluxLeague:
                 avg_vl = epoch_loss / max(n_batches, 1)
                 avg_pvl = epoch_priv_loss / max(n_batches, 1)
                 if epoch % 10 == 0 or epoch == n_epochs - 1:
-                    print(f"  [{policy_id}] epoch {epoch}/{n_epochs}: "
-                          f"value_loss={avg_vl:.4f} priv_loss={avg_pvl:.4f}",
-                          flush=True)
+                    logger.info(f"  [{policy_id}] epoch {epoch}/{n_epochs}: "
+                          f"value_loss={avg_vl:.4f} priv_loss={avg_pvl:.4f}")
                 if WANDB_AVAILABLE and wandb.run is not None:
                     wandb.log({
                         f"pretrain/{policy_id}/value_loss": avg_vl,
@@ -826,7 +822,7 @@ class FluxLeague:
                         f"pretrain/{policy_id}/epoch": epoch,
                     })
 
-        print("[CriticPretrain] Done.", flush=True)
+        logger.info("[CriticPretrain] Done.")
 
     def pretrain_commander_critic(self, data: dict, n_epochs: int = 50,
                                    batch_size: int = 256):
@@ -844,8 +840,8 @@ class FluxLeague:
         cmd_obs = data["commander_obs"].to(self.device)           # [T, 76]
         cmd_returns = data["commander_returns"].to(self.device)    # [T]
 
-        print(f"\n[CriticPretrain] Pre-training commander critics on "
-              f"{cmd_obs.shape[0]} transitions ({n_epochs} epochs)...", flush=True)
+        logger.info(f"\n[CriticPretrain] Pre-training commander critics on "
+              f"{cmd_obs.shape[0]} transitions ({n_epochs} epochs)...")
 
         for policy_id, trainer in self.trainers.items():
             record = self.pool.policies[policy_id]
@@ -881,10 +877,10 @@ class FluxLeague:
 
                 if epoch % 10 == 0 or epoch == n_epochs - 1:
                     avg_loss = total_loss / max(n_batches, 1)
-                    print(f"  [{policy_id}] epoch {epoch}/{n_epochs - 1}: "
-                          f"cmd_value_loss={avg_loss:.4f}", flush=True)
+                    logger.info(f"  [{policy_id}] epoch {epoch}/{n_epochs - 1}: "
+                          f"cmd_value_loss={avg_loss:.4f}")
 
-        print("[CriticPretrain] Commander critics done.", flush=True)
+        logger.info("[CriticPretrain] Commander critics done.")
 
     def pretrain_commander_bc(self, data: dict, n_epochs: int = 30,
                                batch_size: int = 128):
@@ -906,15 +902,14 @@ class FluxLeague:
         active_mask = cmd_actions.abs().sum(dim=-1) > 0.01
         n_active = active_mask.sum().item()
         if n_active == 0:
-            print("[BCPretrain] WARNING: no active commander transitions, skipping",
-                  flush=True)
+            logger.warning("[BCPretrain] WARNING: no active commander transitions, skipping")
             return
 
         active_obs = cmd_obs[active_mask]
         active_actions = cmd_actions[active_mask]
 
-        print(f"\n[BCPretrain] Commander BC on {n_active}/{cmd_obs.shape[0]} "
-              f"transitions ({n_epochs} epochs)...", flush=True)
+        logger.info(f"\n[BCPretrain] Commander BC on {n_active}/{cmd_obs.shape[0]} "
+              f"transitions ({n_epochs} epochs)...")
 
         for policy_id, trainer in self.trainers.items():
             record = self.pool.policies[policy_id]
@@ -964,10 +959,10 @@ class FluxLeague:
 
                 if epoch % 10 == 0 or epoch == n_epochs - 1:
                     avg_loss = total_loss / max(n_batches, 1)
-                    print(f"  [{policy_id}] epoch {epoch}/{n_epochs - 1}: "
-                          f"cmd_bc_loss={avg_loss:.4f}", flush=True)
+                    logger.info(f"  [{policy_id}] epoch {epoch}/{n_epochs - 1}: "
+                          f"cmd_bc_loss={avg_loss:.4f}")
 
-        print("[BCPretrain] Commander BC done.", flush=True)
+        logger.info("[BCPretrain] Commander BC done.")
 
     def pretrain_actor_bc(self, data: dict, n_epochs: int = 30, batch_size: int = 128):
         """Pre-train actor via behavior cloning on scripted demonstration actions.
@@ -988,8 +983,8 @@ class FluxLeague:
         target_actions = data["actions"].to(self.device)
         priv = data["privileged_infos"].to(self.device)
 
-        print(f"\n[BCPretrain] Behavior cloning on {obs.shape[0]} transitions "
-              f"({n_epochs} epochs)...", flush=True)
+        logger.info(f"\n[BCPretrain] Behavior cloning on {obs.shape[0]} transitions "
+              f"({n_epochs} epochs)...")
 
         for policy_id, trainer in self.trainers.items():
             record = self.pool.policies[policy_id]
@@ -1061,11 +1056,10 @@ class FluxLeague:
                 avg_param = epoch_param_loss / max(n_batches, 1)
                 avg_veh = epoch_veh_loss / max(n_batches, 1)
                 if epoch % 10 == 0 or epoch == n_epochs - 1:
-                    print(f"  [{policy_id}] epoch {epoch}/{n_epochs}: "
+                    logger.info(f"  [{policy_id}] epoch {epoch}/{n_epochs}: "
                           f"task={avg_task:.4f} "
                           f"param={avg_param:.4f} "
-                          f"veh={avg_veh:.4f}",
-                          flush=True)
+                          f"veh={avg_veh:.4f}")
                 if WANDB_AVAILABLE and wandb.run is not None:
                     wandb.log({
                         f"bc_pretrain/{policy_id}/task_loss": avg_task,
@@ -1074,7 +1068,7 @@ class FluxLeague:
                         f"bc_pretrain/{policy_id}/epoch": epoch,
                     })
 
-        print("[BCPretrain] Done.", flush=True)
+        logger.info("[BCPretrain] Done.")
 
     def _sample_opponents(self, policy_id: str, n_samples: int = 1) -> list:
         """Pick opponents via Elo-band PFSP if enabled, else standard PFSP."""
@@ -1117,7 +1111,7 @@ class FluxLeague:
             with open(os.path.join(self.checkpoint_dir, "diag_history.json"), "w") as f:
                 json.dump(self.diag_history, f, indent=2)
         except Exception as exc:
-            print(f"[League] WARN: failed to write diag_history: {exc}")
+            logger.warning(f"[League] WARN: failed to write diag_history: {exc}")
 
     def load(self):
         """Load full league state."""
@@ -1136,7 +1130,7 @@ class FluxLeague:
             if record.role != "mutant":
                 continue
             if not os.path.exists(record.checkpoint_path):
-                print(f"[League] WARN: mutant checkpoint missing: "
+                logger.warning(f"[League] WARN: mutant checkpoint missing: "
                       f"{record.checkpoint_path}")
                 continue
             policy_dict = create_team_policy(
@@ -1156,7 +1150,7 @@ class FluxLeague:
             mutant_trainer.load(record.checkpoint_path)
             self.mutant_trainers[pid] = mutant_trainer
         if self.mutant_trainers:
-            print(f"[League] Reconstructed {len(self.mutant_trainers)} "
+            logger.info(f"[League] Reconstructed {len(self.mutant_trainers)} "
                   f"mutant trainers from disk")
 
         if self.elo_sampler is not None:

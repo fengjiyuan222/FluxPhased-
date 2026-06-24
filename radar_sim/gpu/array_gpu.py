@@ -13,9 +13,7 @@ import torch
 from typing import Tuple, Optional
 
 from ..config import DEFAULT_ROWS, DEFAULT_COLS
-
-SPEED_OF_LIGHT = 299792458.0
-DEG2RAD = np.pi / 180.0
+from ..constants import SPEED_OF_LIGHT, DEG2RAD, build_element_grid
 
 
 @wp.kernel
@@ -138,13 +136,9 @@ class PhasedArrayGPU:
         self.device = device
 
         # Build element grid (centered at origin)
-        dx_m = dx_wl * self.wavelength
-        dy_m = dy_wl * self.wavelength
-        x_pos = (np.arange(cols) - (cols - 1) / 2.0) * dx_m
-        y_pos = (np.arange(rows) - (rows - 1) / 2.0) * dy_m
-        X, Y = np.meshgrid(x_pos, y_pos)
-        elem_x = X.ravel().astype(np.float32)
-        elem_y = Y.ravel().astype(np.float32)
+        X, Y = build_element_grid(rows, cols, dx_wl, dy_wl, self.wavelength)
+        elem_x = X.ravel()
+        elem_y = Y.ravel()
 
         self.elem_x = wp.array(elem_x, dtype=wp.float32, device=device)
         self.elem_y = wp.array(elem_y, dtype=wp.float32, device=device)

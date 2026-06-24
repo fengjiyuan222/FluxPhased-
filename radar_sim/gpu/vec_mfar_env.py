@@ -19,13 +19,11 @@ import torch
 from .vec_array import VecArray
 from .vec_channel import VecChannel
 from ..config import DEFAULT_ROWS, DEFAULT_COLS
+from ..constants import SPEED_OF_LIGHT, DEG2RAD, BOLTZMANN, STANDARD_NOISE_TEMP, build_element_grid
 from .vec_interference import VecInterference
 from .vec_element_processor import VecElementProcessor
 from .vec_battlefield import VecBattlefield
 from .vec_missile import swerling_gain_multiplier
-
-SPEED_OF_LIGHT = 299792458.0
-DEG2RAD = np.pi / 180.0
 
 # Action layout per element (22 dims)
 # [0:4]   task fractions (recon, detect, jam, comm) — argmax selects task
@@ -195,16 +193,12 @@ class MFARVecEnv:
         )
 
         # Element positions (shared, computed from array geometry)
-        dx_m = self.dx_wl * self.array.wavelength
-        dy_m = self.dy_wl * self.array.wavelength
-        x_pos = (np.arange(cols) - (cols - 1) / 2.0) * dx_m
-        y_pos = (np.arange(rows) - (rows - 1) / 2.0) * dy_m
-        X, Y = np.meshgrid(x_pos, y_pos)
+        X, Y = build_element_grid(rows, cols, self.dx_wl, self.dy_wl, self.array.wavelength)
         self.elem_x = torch.tensor(
-            X.ravel().astype(np.float32), device=dev_torch,
+            X.ravel(), device=dev_torch,
         )
         self.elem_y = torch.tensor(
-            Y.ravel().astype(np.float32), device=dev_torch,
+            Y.ravel(), device=dev_torch,
         )
 
         # --- Battlefield (missile combat + game state) ---
@@ -566,12 +560,18 @@ class MFARVecEnv:
                     rx_r = (1 - t) * r_per_team
                     dist = (self.radar_pos[:, tx_r, :] - self.radar_pos[:, rx_r, :]).norm(dim=-1)
                     dist = dist.clamp(min=1.0)
-                    delay_samp = (dist / 3e8 * self.fs).long().clamp(0, S - 1)  # [E]
+                    delay_samp = (dist / SPEED_OF_LIGHT * self.fs).long().clamp(0, S - 1)  # [E]
                     gain = (self.array.wavelength / (4 * np.pi * dist))  # [E]
-                    for e_idx in range(E):
-                        sig = tx_signal[e_idx, tx_r, :, :]  # [N, S]
-                        delayed = torch.roll(sig, shifts=-delay_samp[e_idx].item(), dims=-1)
-                        self._buf_rx_signal[e_idx, rx_r, :, :] += delayed * gain[e_idx]
+                    # Batched delay alignment: avoid per-env `.item()` sync points.
+                    # Build a [E, N, S] delayed signal via gather on a rolled index map.
+                    sig = tx_signal[:, tx_r, :, :]  # [E, N, S]
+                    # Construct source index: idx[e, n, s] = (s + delay_samp[e]) % S
+                    S_t = sig.shape[-1]
+                    s_idx = torch.arange(S_t, device=sig.device).view(1, 1, S_t)
+                    src_idx = (s_idx + delay_samp.view(-1, 1, 1)) % S_t  # [E, 1, S]
+                    src_idx = src_idx.expand(E, sig.shape[1], S_t)
+                    delayed = torch.gather(sig, dim=-1, index=src_idx)  # [E, N, S]
+                    self._buf_rx_signal[:, rx_r, :, :] += delayed * gain.view(-1, 1, 1)
 
             self.channel.generate_noise(out=self._buf_noise)
             self._buf_rx_signal += self._buf_noise
@@ -614,8 +614,8 @@ class MFARVecEnv:
         rx_weights = None
         if self.rx_beamforming:
             k = 2.0 * np.pi / self.array.wavelength
-            az_r = avg_az.unsqueeze(-1) * (np.pi / 180.0)
-            el_r = avg_el.unsqueeze(-1) * (np.pi / 180.0)
+            az_r = avg_az.unsqueeze(-1) * DEG2RAD
+            el_r = avg_el.unsqueeze(-1) * DEG2RAD
             u = torch.sin(az_r) * torch.cos(el_r)
             v = torch.sin(el_r)
             ex = self._get_elem_x().view(1, 1, -1)
@@ -993,9 +993,7 @@ class MFARVecEnv:
         r_per_team = R // self.n_teams
 
         # Noise floor: k * T * B * F  (Watts)
-        k = 1.38e-23
-        T = 290.0
-        noise_floor_w = k * T * self.bandwidth * (10.0 ** (self.noise_figure_db / 10.0))
+        noise_floor_w = BOLTZMANN * STANDARD_NOISE_TEMP * self.bandwidth * (10.0 ** (self.noise_figure_db / 10.0))
 
         # TX power per element: mean(|x|^2) over time samples
         tx_power = (tx_signal.real ** 2 + tx_signal.imag ** 2).mean(dim=-1)  # [E, R, N]

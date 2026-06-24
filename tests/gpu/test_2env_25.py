@@ -9,9 +9,8 @@ Covers:
   D. Numerical sanity — no NaN / Inf anywhere.
   E. Reset works between runs.
 """
-import sys, os, time, gc
+import time, gc
 import numpy as np
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 import torch
 import warp as wp
 wp.init()

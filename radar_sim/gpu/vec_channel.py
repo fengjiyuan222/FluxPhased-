@@ -9,7 +9,7 @@ import warp as wp
 import torch
 from typing import Optional
 
-SPEED_OF_LIGHT = 299792458.0
+from ..constants import SPEED_OF_LIGHT, BOLTZMANN, STANDARD_NOISE_TEMP, DEG2RAD
 
 
 @wp.kernel
@@ -78,7 +78,7 @@ class VecChannel:
         self.device = device
 
         noise_power_dbm = (
-            10 * np.log10(1.380649e-23 * 290 * 1000)
+            10 * np.log10(BOLTZMANN * STANDARD_NOISE_TEMP * 1000)
             + 10 * np.log10(bandwidth)
             + noise_figure_db
         )
@@ -159,9 +159,9 @@ class VecChannel:
             )  # [E, R]
 
             # Beam world-frame direction (array-local + array rotation)
-            rot = array_rotation * (np.pi / 180.0) if array_rotation is not None else 0.0
-            world_beam_az_rad = beam_az * (np.pi / 180.0) + rot
-            world_beam_el_rad = beam_el * (np.pi / 180.0)
+            rot = array_rotation * DEG2RAD if array_rotation is not None else 0.0
+            world_beam_az_rad = beam_az * DEG2RAD + rot
+            world_beam_el_rad = beam_el * DEG2RAD
 
             # Off-boresight angles (wrap azimuth to ±π)
             d_az_rad = world_beam_az_rad - tgt_world_az_rad
@@ -320,9 +320,9 @@ class VecChannel:
             tgt_el_rad = torch.atan2(
                 rel[..., 2], torch.sqrt(rel[..., 0]**2 + rel[..., 1]**2).clamp(min=1.0),
             )
-            rot = array_rotation * (np.pi / 180.0) if array_rotation is not None else 0.0
-            world_beam_az_rad = beam_az * (np.pi / 180.0) + rot
-            world_beam_el_rad = beam_el * (np.pi / 180.0)
+            rot = array_rotation * DEG2RAD if array_rotation is not None else 0.0
+            world_beam_az_rad = beam_az * DEG2RAD + rot
+            world_beam_el_rad = beam_el * DEG2RAD
             d_az_rad = world_beam_az_rad - tgt_az_rad
             d_az_rad = torch.atan2(torch.sin(d_az_rad), torch.cos(d_az_rad))
             d_el_rad = world_beam_el_rad - tgt_el_rad

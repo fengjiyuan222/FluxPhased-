@@ -8,9 +8,8 @@ import numpy as np
 import torch
 
 from ..config import DEFAULT_ROWS, DEFAULT_COLS
+from ..constants import SPEED_OF_LIGHT, DEG2RAD, build_element_grid
 
-SPEED_OF_LIGHT = 299792458.0
-DEG2RAD = np.pi / 180.0
 DEFAULT_POLARIZATION_LOSS_DB = 3.0
 
 
@@ -44,16 +43,12 @@ class VecInterference:
         self.polarization_loss_db = polarization_loss_db
         self.tx_power_dbm = tx_power_dbm
 
-        dx_m = dx_wl * self.wavelength
-        dy_m = dy_wl * self.wavelength
-        x_pos = (np.arange(cols) - (cols - 1) / 2.0) * dx_m
-        y_pos = (np.arange(rows) - (rows - 1) / 2.0) * dy_m
-        X, Y = np.meshgrid(x_pos, y_pos)
+        X, Y = build_element_grid(rows, cols, dx_wl, dy_wl, self.wavelength)
         self.elem_x = torch.tensor(
-            X.ravel().astype(np.float32), device=torch.device(device),
+            X.ravel(), device=torch.device(device),
         )
         self.elem_y = torch.tensor(
-            Y.ravel().astype(np.float32), device=torch.device(device),
+            Y.ravel(), device=torch.device(device),
         )
         self._directivity_linear = float(
             np.sqrt(4.0 * np.pi * self.n_elem * dx_wl * dy_wl),
@@ -169,21 +164,30 @@ class VecInterference:
             for j in range(R):
                 if i == j:
                     continue
-                d = delay_all[:, i, j]  # [E] int64, stays on GPU
-                a = rx_amplitude[:, i, j]  # [E] float32, stays on GPU
+                d = delay_all[:, i, j]  # [E] int64
+                a = rx_amplitude[:, i, j]  # [E] float32
 
-                # Skip pairs where all amplitudes are negligible (GPU-side check)
-                active = a > 1e-15  # [E] bool, no sync
-                if not active.any():
+                # Transfer the small [E] delay + amplitude tensors to CPU ONCE
+                # (instead of .unique() + per-value .item(), each a GPU→CPU sync).
+                # E is small (4–12), so a single transfer is cheaper than multiple
+                # syncs. The active check is done on CPU to avoid an extra .any() sync.
+                d_cpu = d.cpu().numpy()
+                a_cpu = a.cpu().numpy()
+                act_cpu = a_cpu > 1e-15
+                if not act_cpu.any():
                     continue
 
-                # Group by unique delay values (few unique values typically)
-                for d_val in d[active].unique():
-                    d_int = int(d_val.item())  # single sync per unique delay
+                unique_delays = np.unique(d_cpu[act_cpu])
+
+                for d_int in unique_delays:
                     if d_int >= S:
                         continue
-                    env_mask = (d == d_val) & active  # [E] bool
-                    idx = torch.where(env_mask)[0]
-                    scale = a[env_mask].unsqueeze(1).unsqueeze(2)  # [n_active, 1, 1]
-                    shifted = baseband[:S - d_int].unsqueeze(0).unsqueeze(0)  # [1, 1, S-d]
-                    out[idx, j, :, d_int:] += scale * shifted
+                    env_mask = (d_cpu == d_int) & act_cpu  # [E] bool (CPU)
+                    idx = torch.as_tensor(
+                        np.where(env_mask)[0], device=out.device, dtype=torch.long,
+                    )
+                    scale = torch.as_tensor(
+                        a_cpu[env_mask], device=out.device, dtype=out.dtype,
+                    ).unsqueeze(1).unsqueeze(2)  # [n_active, 1, 1]
+                    shifted = baseband[:S - int(d_int)].unsqueeze(0).unsqueeze(0)  # [1, 1, S-d]
+                    out[idx, j, :, int(d_int):] += scale * shifted

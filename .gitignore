@@ -5,7 +5,28 @@ __pycache__/
 dist/
 build/
 .env
+
+# Model checkpoints / saved state
 *.pt
 *.pth
+checkpoints/
+
+# Training logs and run artifacts
+logs/
+*.log
 wandb/
+
+# Benchmark / baseline outputs
+baselines/*.txt
+
+# Local metadata caches
+.pytest_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+.ruff_cache/
+
+# IDE / editor local state
 .claude/
+.vscode/
+.idea/
+settings.json

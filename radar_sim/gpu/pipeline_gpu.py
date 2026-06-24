@@ -19,11 +19,10 @@ from dataclasses import dataclass, field
 from .array_gpu import PhasedArrayGPU
 from .channel_gpu import ChannelGPU
 from ..config import DEFAULT_ROWS, DEFAULT_COLS
+from ..constants import SPEED_OF_LIGHT, BOLTZMANN, STANDARD_NOISE_TEMP
 from .waveform_gpu import WaveformGeneratorGPU
 from .receiver_gpu import RadarReceiverGPU
 from .interference_gpu import InterferenceEngineGPU
-
-SPEED_OF_LIGHT = 299792458.0
 
 
 @dataclass
@@ -269,7 +268,7 @@ class RadarPipelineGPU:
             # Add thermal noise
             noise_figure_db = 5.0
             noise_power_dbm = (
-                10 * np.log10(1.380649e-23 * 290 * 1000)
+                10 * np.log10(BOLTZMANN * STANDARD_NOISE_TEMP * 1000)
                 + 10 * np.log10(rs.bandwidth_hz)
                 + noise_figure_db
             )

@@ -15,7 +15,7 @@ import warp as wp
 import torch
 from typing import Optional, List
 
-SPEED_OF_LIGHT = 299792458.0
+from ..constants import SPEED_OF_LIGHT
 
 
 @wp.kernel

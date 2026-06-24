@@ -9,7 +9,7 @@ import numpy as np
 import warp as wp
 import torch
 
-SPEED_OF_LIGHT = 299792458.0
+from ..constants import SPEED_OF_LIGHT
 
 
 @wp.kernel
@@ -133,8 +133,8 @@ class VecReceiver:
 
     def _cfar_detect_batched(
         self, rd_power: torch.Tensor, n_doppler: int, n_range: int,
-    ) -> np.ndarray:
-        """Run batched 2D CA-CFAR. Returns [E*R, n_doppler, n_range] bool."""
+    ) -> torch.Tensor:
+        """Run batched 2D CA-CFAR. Returns [E*R, n_doppler, n_range] float32 on GPU."""
         E, R = self.num_envs, self.n_radars
         ER = E * R
 
@@ -167,84 +167,87 @@ class VecReceiver:
             device=self.device,
         )
 
-        # Copy to CPU numpy for extraction
-        return self._det_buf.cpu().numpy()
+        # Keep detection mask on GPU; extraction is GPU-side too.
+        return self._det_buf
 
     def _extract_all(
-        self, rd_power: torch.Tensor, detections: np.ndarray,
+        self, rd_power: torch.Tensor, detections: torch.Tensor,
     ) -> list:
-        """Extract target detections for all env-radar pairs (vectorized).
+        """Extract target detections for all env-radar pairs (GPU-vectorized).
 
-        Iterates only over CFAR-flagged cells (typically sparse) rather than
-        the full (n_doppler x n_range) grid. Local-max check uses tensor ops.
+        Local-max check uses max_pool2d (3×3 window) on GPU; only the final
+        sparse detection points are transferred to CPU. This avoids moving the
+        full [E, R, n_doppler, n_range] power map to CPU every step.
         """
+        import torch.nn.functional as F
+
         E, R = self.num_envs, self.n_radars
         _, _, n_doppler, n_range = rd_power.shape
+        ER = E * R
+        dev = rd_power.device
 
-        rd_np = rd_power.cpu().numpy()
-        doppler_center = n_doppler // 2
+        # Edge-based noise floor on GPU: mean of border cells, [E, R]
+        edge_top = rd_power[:, :, :4, :].reshape(E, R, -1)
+        edge_bot = rd_power[:, :, -4:, :].reshape(E, R, -1)
+        edge_left = rd_power[:, :, :, :4].reshape(E, R, -1)
+        edge_right = rd_power[:, :, :, -4:].reshape(E, R, -1)
+        edges = torch.cat([edge_top, edge_bot, edge_left, edge_right], dim=-1)
+        noise_floor = edges.mean(dim=-1).clamp(min=1e-15)  # [E, R]
 
-        # Edge-based noise floor: [E, R]
-        edge_top = rd_np[:, :, :4, :].reshape(E, R, -1)
-        edge_bot = rd_np[:, :, -4:, :].reshape(E, R, -1)
-        edge_left = rd_np[:, :, :, :4].reshape(E, R, -1)
-        edge_right = rd_np[:, :, :, -4:].reshape(E, R, -1)
-        edges = np.concatenate([edge_top, edge_bot, edge_left, edge_right], axis=-1)
-        noise_floor = edges.mean(axis=-1)
-        noise_floor = np.maximum(noise_floor, 1e-15)  # [E, R]
+        # Local-max via 3×3 max-pool on the [ER, 1, n_doppler, n_range] map.
+        rd_flat = rd_power.reshape(ER, 1, n_doppler, n_range)
+        # padding=1 keeps spatial dims; max_pool with stride 1 → 3×3 neighborhood max.
+        pooled = F.max_pool2d(rd_flat, kernel_size=3, stride=1, padding=1)
+        is_local_max = (rd_flat == pooled)  # [ER, 1, n_doppler, n_range]
 
+        det_flat = detections.reshape(ER, 1, n_doppler, n_range)
+        # Active cells: CFAR-flagged AND local-max AND interior (border excluded).
+        interior = torch.ones_like(det_flat, dtype=torch.bool)
+        interior[:, :, 0, :] = False
+        interior[:, :, -1, :] = False
+        interior[:, :, :, 0] = False
+        interior[:, :, :, -1] = False
+        active = (det_flat >= 0.5) & is_local_max & interior  # [ER, 1, H, W]
+        active = active.squeeze(1)  # [ER, H, W]
+
+        # Flatten active cells per (env, radar) and gather their values on GPU.
+        # We transfer only indices + values of active cells (sparse) to CPU.
         all_detections = []
+        doppler_center = n_doppler // 2
+        # Move the small boolean mask and gather indices to CPU once.
+        active_cpu = active.cpu()  # [ER, H, W] bool — small relative to rd_power
         for e in range(E):
             env_dets = []
             for r_idx in range(R):
                 er = e * R + r_idx
-                det_mask = detections[er]
-                rd = rd_np[e, r_idx]
-                nf = noise_floor[e, r_idx]
+                d_idx, r_idx_arr = torch.where(active_cpu[er])
+                if d_idx.numel() == 0:
+                    env_dets.append([])
+                    continue
+                # Gather values from GPU for the few active cells.
+                vals = rd_power[e, r_idx, d_idx, r_idx_arr]
+                vals_np = vals.cpu().numpy()
+                d_idx_np = d_idx.numpy()
+                r_idx_np = r_idx_arr.numpy()
+                nf = noise_floor[e, r_idx].item()
 
-                # Indices of CFAR-flagged cells (excluding border)
-                d_idx, r_idx_arr = np.where(det_mask >= 0.5)
-                interior = (
-                    (d_idx >= 1) & (d_idx < n_doppler - 1)
-                    & (r_idx_arr >= 1) & (r_idx_arr < n_range - 1)
-                )
-                d_idx = d_idx[interior]
-                r_idx_arr = r_idx_arr[interior]
+                snr_db = 10.0 * np.log10(vals_np / nf)
+                range_m = r_idx_np * self.range_res
+                doppler_bin = d_idx_np - doppler_center
+                doppler_hz = doppler_bin * self.doppler_bin_hz
+                velocity_mps = doppler_hz * SPEED_OF_LIGHT / (2.0 * self.fc)
 
+                order = np.argsort(-snr_db)[:50]
                 dets = []
-                if d_idx.size > 0:
-                    # Local-max check: compare cell to 8-neighbours via stack
-                    center = rd[d_idx, r_idx_arr]
-                    is_max = np.ones_like(center, dtype=bool)
-                    for dd in (-1, 0, 1):
-                        for rr in (-1, 0, 1):
-                            if dd == 0 and rr == 0:
-                                continue
-                            neighbor = rd[d_idx + dd, r_idx_arr + rr]
-                            is_max &= center >= neighbor
-
-                    d_idx = d_idx[is_max]
-                    r_idx_arr = r_idx_arr[is_max]
-                    center = center[is_max]
-
-                    snr_db = 10.0 * np.log10(center / nf)
-                    range_m = r_idx_arr * self.range_res
-                    doppler_bin = d_idx - doppler_center
-                    doppler_hz = doppler_bin * self.doppler_bin_hz
-                    velocity_mps = doppler_hz * SPEED_OF_LIGHT / (2.0 * self.fc)
-
-                    # Sort by SNR descending
-                    order = np.argsort(-snr_db)[:50]
-                    for k in order:
-                        dets.append({
-                            "range_m": float(range_m[k]),
-                            "velocity_mps": float(velocity_mps[k]),
-                            "snr_db": float(snr_db[k]),
-                            "range_bin": int(r_idx_arr[k]),
-                            "doppler_bin": int(d_idx[k]),
-                            "doppler_hz": float(doppler_hz[k]),
-                        })
-
+                for k in order:
+                    dets.append({
+                        "range_m": float(range_m[k]),
+                        "velocity_mps": float(velocity_mps[k]),
+                        "snr_db": float(snr_db[k]),
+                        "range_bin": int(r_idx_np[k]),
+                        "doppler_bin": int(d_idx_np[k]),
+                        "doppler_hz": float(doppler_hz[k]),
+                    })
                 env_dets.append(dets)
             all_detections.append(env_dets)
 

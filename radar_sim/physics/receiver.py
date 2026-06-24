@@ -15,9 +15,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from ..config import RFConfig, WaveformConfig, CPIConfig
-
-
-SPEED_OF_LIGHT = 299792458.0
+from ..constants import SPEED_OF_LIGHT
 
 
 class MatchedFilter:

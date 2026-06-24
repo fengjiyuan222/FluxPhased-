@@ -17,8 +17,8 @@ from typing import Dict, List
 
 from .array_gpu import PhasedArrayGPU
 from .channel_gpu import ChannelGPU
+from ..constants import SPEED_OF_LIGHT
 
-SPEED_OF_LIGHT = 299792458.0
 POLARIZATION_LOSS_DB = 3.0
 
 

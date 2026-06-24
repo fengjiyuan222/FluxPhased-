@@ -17,8 +17,7 @@ from .vec_receiver import VecReceiver
 from .vec_interference import VecInterference
 from .waveform_gpu import WaveformGeneratorGPU
 from ..config import DEFAULT_ROWS, DEFAULT_COLS
-
-SPEED_OF_LIGHT = 299792458.0
+from ..constants import SPEED_OF_LIGHT
 
 
 class RadarSimVecEnv:

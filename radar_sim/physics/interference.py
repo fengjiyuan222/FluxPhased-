@@ -12,6 +12,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from .channel import compute_jamming_power, free_space_path_loss_db
+from ..constants import BOLTZMANN, STANDARD_NOISE_TEMP
 
 
 class InterferenceEngine:
@@ -82,8 +83,7 @@ class InterferenceEngine:
         )
 
         # Noise floor of victim
-        BOLTZMANN = 1.380649e-23
-        noise_power_dbm = 10.0 * np.log10(BOLTZMANN * 290.0 * 1000.0)
+        noise_power_dbm = 10.0 * np.log10(BOLTZMANN * STANDARD_NOISE_TEMP * 1000.0)
         noise_power_dbm += 10.0 * np.log10(victim["bandwidth_hz"])
         noise_power_dbm += victim.get("noise_figure_db", 5.0)
 

@@ -7,8 +7,7 @@ All outputs are torch tensors on GPU, complex64.
 import torch
 import numpy as np
 from ..config import RFConfig, WaveformConfig, CPIConfig
-
-SPEED_OF_LIGHT = 299792458.0
+from ..constants import SPEED_OF_LIGHT
 
 
 def _to_tensor(arr, device):

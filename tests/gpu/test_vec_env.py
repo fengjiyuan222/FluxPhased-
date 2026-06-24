@@ -6,12 +6,8 @@ Validates:
   3. benchmark: timing + VRAM for various num_envs
 """
 
-import sys
-import os
 import time
 import numpy as np
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 import torch
 import warp as wp

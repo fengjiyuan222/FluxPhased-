@@ -4,13 +4,8 @@ Tests each module individually and then runs a full 4-radar CPI simulation.
 Validates correctness against known analytical results where possible.
 """
 
-import sys
-import os
 import time
 import numpy as np
-
-# Add raid/ to path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 import torch
 import warp as wp

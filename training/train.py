@@ -24,14 +24,43 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from radar_sim.gpu.vec_mfar_env import MFARVecEnv
 from radar_sim.config import DEFAULT_ROWS, DEFAULT_COLS
+from radar_sim.logging_utils import configure_logging, get_logger
 from training.flux_league import FluxLeague
 from training.curriculum.phased_trainer import PhasedTrainer
 
+logger = get_logger(__name__)
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    """Recursively merge `override` into `base`. `override` wins on conflicts."""
+    result = dict(base)
+    for k, v in override.items():
+        if k in result and isinstance(result[k], dict) and isinstance(v, dict):
+            result[k] = _deep_merge(result[k], v)
+        else:
+            result[k] = v
+    return result
+
 
 def load_config(path: str) -> dict:
-    """Load YAML config file."""
+    """Load YAML config file, supporting single-level inheritance via `extends:`.
+
+    A config may set `extends: <relative-or-absolute-path>` to inherit from a
+    base config; the child is deep-merged on top of the base. The `extends:`
+    key is resolved relative to the config file's directory (or treated as
+    absolute) and removed from the returned dict.
+    """
     with open(path) as f:
-        return yaml.safe_load(f)
+        cfg = yaml.safe_load(f) or {}
+
+    extends = cfg.pop("extends", None)
+    if extends:
+        base_path = extends
+        if not os.path.isabs(base_path):
+            base_path = os.path.join(os.path.dirname(os.path.abspath(path)), base_path)
+        base = load_config(base_path)
+        cfg = _deep_merge(base, cfg)
+    return cfg
 
 
 def create_env(config: dict) -> MFARVecEnv:
@@ -164,6 +193,12 @@ def main():
     )
     args = parser.parse_args()
 
+    # Configure logging (console + optional file via FLUXPHASED_LOG_FILE env var).
+    configure_logging(
+        level=os.environ.get("FLUXPHASED_LOG_LEVEL", "INFO"),
+        log_file=os.environ.get("FLUXPHASED_LOG_FILE"),
+    )
+
     # Set seed
     torch.manual_seed(args.seed)
     import numpy as np
@@ -183,33 +218,41 @@ def main():
         for p in parts[:-1]:
             node = node.setdefault(p, {})
         node[parts[-1]] = val
-        print(f"[config] override {key}={val!r}")
+        logger.info("[config] override %s=%r", key, val)
     if args.device:
         config["env"]["device"] = args.device
     if args.sub_array_size > 0:
         config["sub_array_size"] = args.sub_array_size
 
-    print(f"FluxPhased League Training")
-    print(f"Config: {args.config}")
-    print(f"Device: {config['env'].get('device', 'cuda')}")
+    logger.info("FluxPhased League Training")
+    logger.info("Config: %s", args.config)
+    logger.info("Device: %s", config['env'].get('device', 'cuda'))
 
     # Compute env dimensions from config WITHOUT creating a GPU env.
     # Creating two MFARVecEnv instances simultaneously (one here, one in
     # run_phase_a) would OOM on large 25×25 configs (~36 GB VRAM each).
     env_params = compute_env_params(config)
-    print(f"Environment: E={config['env'].get('num_envs', 4)}, "
-          f"R={env_params['n_radars']}, "
-          f"N={env_params['n_elem']}, P={env_params['n_pulses']}, "
-          f"bins={env_params['n_bins']}")
+    logger.info("Environment: E=%s, R=%s, N=%s, P=%s, bins=%s",
+                config['env'].get('num_envs', 4),
+                env_params['n_radars'], env_params['n_elem'],
+                env_params['n_pulses'], env_params['n_bins'])
     n_elem = env_params['n_elem']
     state_dim = (n_elem * (env_params['n_pulses'] * env_params['n_bins'] + 2 + 4)
                  + 5 + 12 + env_params['num_output_length'])
-    print(f"State dim: {state_dim}, Action dim: {n_elem * 22 + 3}")
+    logger.info("State dim: %s, Action dim: %s", state_dim, n_elem * 22 + 3)
 
     # --- WandB init ---
     if WANDB_AVAILABLE:
         run_name = f"league_{env_params['n_elem']}elem_{config['env'].get('num_envs', 4)}env_{time.strftime('%Y%m%d_%H%M%S')}"
-        wandb.login(key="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", relogin=True, verify=True)
+        # Read API key from environment variable instead of hardcoding.
+        # Never commit real keys to the repository. To configure:
+        #   export WANDB_API_KEY="your-key-here"
+        _wandb_key = os.environ.get("WANDB_API_KEY")
+        if _wandb_key:
+            wandb.login(key=_wandb_key, relogin=True, verify=True)
+        else:
+            # Let wandb fall back to its own credential discovery (~/.netrc, etc.)
+            wandb.login()
         wandb.init(
             project="fluxphased",
             name=run_name,
@@ -225,15 +268,15 @@ def main():
             },
             save_code=False,
         )
-        print(f"[wandb] Initialized run: {run_name}")
+        logger.info("[wandb] Initialized run: %s", run_name)
     else:
-        print("[wandb] wandb not available; skipping logging")
+        logger.info("[wandb] wandb not available; skipping logging")
 
     # Create league (no GPU env needed)
     league = create_league(config, env_params)
 
     if args.resume:
-        print(f"Resuming from {args.resume}")
+        logger.info("Resuming from %s", args.resume)
         league.load()
         # Re-create trainers from pool — need a real env for init_buffers().
         # Create, initialize, and immediately destroy to avoid holding VRAM.

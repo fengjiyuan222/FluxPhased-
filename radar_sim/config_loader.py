@@ -5,11 +5,18 @@ and provides a bridge to MFARVecEnv constructor kwargs.
 """
 
 import os
+import typing
 import yaml
 from dataclasses import fields, asdict
 from typing import Tuple
 
 from .config import PhysicsConfig, AlgorithmConfig
+
+
+def _is_tuple_type(tp) -> bool:
+    """True if `tp` is typing.Tuple[...] or tuple."""
+    origin = typing.get_origin(tp)
+    return origin is tuple or tp is tuple
 
 
 def _dict_to_dataclass(cls, d: dict):
@@ -20,10 +27,12 @@ def _dict_to_dataclass(cls, d: dict):
     for f in fields(cls):
         if f.name in d:
             val = d[f.name]
-            # Handle tuple fields (YAML loads as list)
-            if hasattr(f.type, '__origin__'):
-                pass
-            if isinstance(val, list) and f.name.endswith('_pos') or f.name == 'map_size':
+            # YAML loads tuples as lists; convert back when the field is a tuple.
+            # Note: previously this used `... and f.name.endswith('_pos') or
+            # f.name == 'map_size'`, which due to operator precedence missed
+            # tuple fields like freq_range / beam_az_range. We now key off the
+            # field's type annotation instead.
+            if isinstance(val, list) and _is_tuple_type(f.type):
                 val = tuple(val)
             # Check if field type is a dataclass
             field_type = f.type

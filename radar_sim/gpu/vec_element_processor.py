@@ -15,8 +15,7 @@ from .waveform_gpu import (
     generate_nlfm, generate_p4,
     generate_noise_broadband, generate_noise_spot, generate_drfm,
 )
-
-SPEED_OF_LIGHT = 299792458.0
+from ..constants import SPEED_OF_LIGHT, DEG2RAD
 
 # Task IDs
 TASK_RECON = 0
@@ -394,7 +393,6 @@ class VecElementProcessor:
         E, R, N = task_ids.shape
         dev = torch.device(self.device)
         k = 2.0 * np.pi / wavelength
-        DEG2RAD = np.pi / 180.0
 
         # Phase weights for beam steering
         az_rad = beam_az.clamp(-90, 90) * DEG2RAD  # [E, R, N]
