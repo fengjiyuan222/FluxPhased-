@@ -48,7 +48,7 @@ class VecBattlefield:
         n_teams: int = 2,
         map_size=(20000.0, 20000.0),
         speed_ms: float = 244.4,
-        kill_radius_m: float = 500.0,
+        kill_radius_m: float = 100.0,
         missile_rcs_dbsm: float = 10.0,
         rcs_nose_dbsm: float = -5.0,
         rcs_side_dbsm: float = 12.0,
@@ -56,6 +56,12 @@ class VecBattlefield:
         swerling_model: int = 3,
         red_launch_pos=(0.0, -10000.0),
         blue_launch_pos=(0.0, 10000.0),
+        # NEW: 3D flight + PN guidance parameters
+        cruise_altitude_m: float = 100.0,
+        terminal_range_m: float = 2000.0,
+        terminal_dive_angle_deg: float = 25.0,
+        pn_gain: float = 3.0,
+        max_overload_g: float = 5.0,
         fs: float = 200e6,
         symbol_rate: float = 1e6,
         num_input_length: int = 32,
@@ -95,18 +101,23 @@ class VecBattlefield:
                 )
             )
 
-        # Launch positions per team
+        # Launch positions per team (z=0; missiles override to cruise altitude)
         self.launch_pos = torch.zeros(n_teams, 3, device=dev)
         self.launch_pos[TEAM_RED] = torch.tensor([red_launch_pos[0], red_launch_pos[1], 0.0])
         self.launch_pos[TEAM_BLUE] = torch.tensor([blue_launch_pos[0], blue_launch_pos[1], 0.0])
 
-        # Missile subsystem
+        # Missile subsystem — now with 3D flight + PN guidance
         self.missile = VecMissile(
             num_envs=num_envs, n_teams=n_teams,
             speed_ms=speed_ms, kill_radius_m=kill_radius_m,
             rcs_dbsm=missile_rcs_dbsm, device=device,
             rcs_nose_dbsm=rcs_nose_dbsm, rcs_side_dbsm=rcs_side_dbsm,
             rcs_tail_dbsm=rcs_tail_dbsm, swerling_model=swerling_model,
+            cruise_altitude_m=cruise_altitude_m,
+            terminal_range_m=terminal_range_m,
+            terminal_dive_angle_deg=terminal_dive_angle_deg,
+            pn_gain=pn_gain,
+            max_overload_g=max_overload_g,
         )
 
         # Game state

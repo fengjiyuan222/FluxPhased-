@@ -43,8 +43,11 @@ class RFConfig:
 
 @dataclass
 class CPIConfig:
-    prf: float = 10.0e3
+    prf: float = 8.0e3          # base PRF (Hz); R_unambig = c/(2*PRF) = 18.75 km
     pulses_per_cpi: int = 32
+    # Staggered PRFs for range/Doppler ambiguity resolution.
+    # Used by downstream ambiguity-resolution logic; the simulation runs on `prf`.
+    prf_stagger_hz: Tuple[float, ...] = (8.0e3, 9.0e3, 11.0e3)
 
     @property
     def pri(self) -> float:
@@ -52,9 +55,17 @@ class CPIConfig:
 
 
 @dataclass
+class RadarPlatformConfig:
+    """Radar platform geometry — antenna height above local ground/sea (m)."""
+    altitude_min_m: float = 5.0    # ground-based or low shipborne
+    altitude_max_m: float = 25.0   # high shipborne / mast-mounted
+
+
+@dataclass
 class MissileConfig:
     speed_ms: float = 244.4
-    kill_radius_m: float = 500.0
+    # Lethal radius reduced from 500 m to 100 m (blast-fragmentation warhead).
+    kill_radius_m: float = 100.0
     rcs_dbsm: float = 10.0
     rcs_nose_dbsm: float = -5.0
     rcs_side_dbsm: float = 12.0
@@ -62,6 +73,49 @@ class MissileConfig:
     swerling_model: int = 3
     red_launch_pos: Tuple[float, float] = (0.0, -10000.0)
     blue_launch_pos: Tuple[float, float] = (0.0, 10000.0)
+    # 3D flight geometry (NEW)
+    cruise_altitude_m: float = 100.0          # sea-skimming / terrain-following
+    terminal_range_m: float = 2000.0         # range at which dive begins
+    terminal_dive_angle_deg: float = 25.0     # dive angle below horizontal
+    # Proportional navigation guidance (replaces pure-pursuit)
+    pn_gain: float = 3.0                      # navigation constant N
+    max_overload_g: float = 5.0               # max lateral acceleration (g)
+
+
+@dataclass
+class AtmosphereConfig:
+    """Atmospheric propagation losses — ITU-R P.838 rain + clear-air gaseous."""
+    enabled: bool = True
+    rain_rate_mmh: float = 5.0                # rain rate (mm/h)
+    # ITU-R P.838 X-band (~10 GHz) coefficients, vertical polarisation:
+    #   gamma_R (dB/km) = k * R^alpha
+    rain_k: float = 0.0090
+    rain_alpha: float = 1.27
+    # Clear-air gaseous attenuation (O2 + H2O vapour) at X-band, sea level.
+    clear_air_db_per_km: float = 0.012
+    # Cloud liquid-water attenuation (linear approx at X-band).
+    cloud_atten_db_per_km_per_gm3: float = 0.39
+    cloud_liquid_density_gm3: float = 0.0     # 0 = no cloud
+
+
+@dataclass
+class HorizonConfig:
+    """Radar line-of-sight (4/3 earth refraction model)."""
+    enabled: bool = True
+    refraction_factor: float = 1.3333          # 4/3 standard atmosphere
+    earth_radius_m: float = 6371000.0
+    # Beyond-horizon additional loss (dB) — diffraction shadow approximation.
+    mask_loss_db: float = 40.0
+
+
+@dataclass
+class ClutterConfig:
+    """Ground/sea backscatter clutter (gamma model)."""
+    enabled: bool = True
+    model: str = "gamma"                       # "gamma" | "git" | "none"
+    gamma_db: float = -15.0                    # ground (rural); sea state 3: -25
+    # Internal clutter spectral spread (m/s) — wind motion of scatterers.
+    velocity_spread_ms: float = 3.0
 
 
 @dataclass
@@ -115,7 +169,11 @@ class PhysicsConfig:
     array: ArrayGeometry = field(default_factory=ArrayGeometry)
     rf: RFConfig = field(default_factory=RFConfig)
     cpi: CPIConfig = field(default_factory=CPIConfig)
+    radar_platform: RadarPlatformConfig = field(default_factory=RadarPlatformConfig)
     missile: MissileConfig = field(default_factory=MissileConfig)
+    atmosphere: AtmosphereConfig = field(default_factory=AtmosphereConfig)
+    horizon: HorizonConfig = field(default_factory=HorizonConfig)
+    clutter: ClutterConfig = field(default_factory=ClutterConfig)
     battlefield: BattlefieldConfig = field(default_factory=BattlefieldConfig)
     reset: ResetConfig = field(default_factory=ResetConfig)
     interference: InterferenceConfig = field(default_factory=InterferenceConfig)

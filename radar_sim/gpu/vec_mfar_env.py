@@ -46,7 +46,7 @@ class MFARVecEnv:
         self, num_envs: int = 2, n_radars: int = 4,
         rows: int = DEFAULT_ROWS, cols: int = DEFAULT_COLS,
         fc: float = 10e9, bandwidth: float = 200e6,
-        prf: float = 10e3, pulses_per_cpi: int = 32,
+        prf: float = 8e3, pulses_per_cpi: int = 32,
         n_targets: int = 1, tx_power_w: float = 1.0,
         target_rcs_dbsm: float = 20.0,
         fft_size: int = 0, symbol_rate: float = 1e6,
@@ -59,7 +59,7 @@ class MFARVecEnv:
         noise_figure_db: float = 5.0,
         map_size: tuple = (20000.0, 20000.0),
         speed_ms: float = 244.4,
-        kill_radius_m: float = 500.0,
+        kill_radius_m: float = 100.0,            # was 500 (blast-fragmentation)
         missile_rcs_dbsm: float = 10.0,
         rcs_nose_dbsm: float = -5.0,
         rcs_side_dbsm: float = 12.0,
@@ -71,6 +71,19 @@ class MFARVecEnv:
         tx_rx_isolation_db: float = 200.0,  # disable self-interference by default
         cpi_preallocate: bool = True,
         rx_beamforming: bool = True,  # coherently combine elements on RX (+28dB SNR)
+        # NEW: 3D missile flight + PN guidance
+        cruise_altitude_m: float = 100.0,
+        terminal_range_m: float = 2000.0,
+        terminal_dive_angle_deg: float = 25.0,
+        pn_gain: float = 3.0,
+        max_overload_g: float = 5.0,
+        # NEW: radar platform altitude range (m, above ground)
+        radar_altitude_min_m: float = 5.0,
+        radar_altitude_max_m: float = 25.0,
+        # NEW: atmospheric / horizon / clutter config dicts (forwarded to VecChannel)
+        atmosphere_config: dict = None,
+        horizon_config: dict = None,
+        clutter_config: dict = None,
         reset_config: dict = None,
         reward_config: dict = None,
     ):
@@ -100,6 +113,12 @@ class MFARVecEnv:
         self.rx_beamforming = rx_beamforming
         self.reset_config = reset_config or {}
         self.reward_config = reward_config or {}
+        # NEW: radar altitude range
+        self.radar_altitude_min_m = float(radar_altitude_min_m)
+        self.radar_altitude_max_m = float(radar_altitude_max_m)
+        # NEW: store clutter config for use in step()
+        self.clutter_config = clutter_config or {}
+        self.clutter_enabled = bool(self.clutter_config.get('enabled', False))
 
         self.pri = 1.0 / prf
         self.n_samples = max(1, int(self.pri * self.fs))
@@ -119,6 +138,9 @@ class MFARVecEnv:
             num_envs=num_envs, n_radars=n_radars,
             n_elem=N, n_samples=S, device=device,
             noise_figure_db=noise_figure_db,
+            atmosphere_config=atmosphere_config,
+            horizon_config=horizon_config,
+            clutter_config=clutter_config,
         )
         self.interference = VecInterference(
             fc=fc, bandwidth=bandwidth, rows=rows, cols=cols,
@@ -223,6 +245,12 @@ class MFARVecEnv:
             swerling_model=swerling_model,
             red_launch_pos=red_launch_pos,
             blue_launch_pos=blue_launch_pos,
+            # NEW: 3D missile flight + PN guidance
+            cruise_altitude_m=cruise_altitude_m,
+            terminal_range_m=terminal_range_m,
+            terminal_dive_angle_deg=terminal_dive_angle_deg,
+            pn_gain=pn_gain,
+            max_overload_g=max_overload_g,
             reward_config=reward_config,
         )
 
@@ -293,7 +321,11 @@ class MFARVecEnv:
             y_center = (t * 2 - 1) * y_offset
             self.radar_pos[env_ids, r_start:r_end, 0] = (torch.rand(E, n_r, device=dev) - 0.5) * pos_spread_x
             self.radar_pos[env_ids, r_start:r_end, 1] = y_center + (torch.rand(E, n_r, device=dev) - 0.5) * pos_spread_y
-            self.radar_pos[env_ids, r_start:r_end, 2] = 0.0
+            # NEW: randomize radar platform altitude (ground-based radar on mast)
+            alt_range = self.radar_altitude_max_m - self.radar_altitude_min_m
+            self.radar_pos[env_ids, r_start:r_end, 2] = (
+                self.radar_altitude_min_m + torch.rand(E, n_r, device=dev) * alt_range
+            )
 
         self.radar_vel[env_ids] = (torch.rand(E, self.n_radars, 3, device=dev) - 0.5) * vel_range
         self.radar_heading[env_ids] = torch.rand(E, self.n_radars, device=dev) * hdg_range
@@ -575,6 +607,21 @@ class MFARVecEnv:
 
             self.channel.generate_noise(out=self._buf_noise)
             self._buf_rx_signal += self._buf_noise
+
+            # NEW: inject ground/sea clutter (gamma backscatter model)
+            if self.clutter_enabled and self.n_targets > 0:
+                clutter = self.channel.generate_clutter(
+                    radar_pos=self.radar_pos,
+                    target_pos=self.target_pos[:, 0],
+                    beam_az_deg=avg_az, beam_el_deg=avg_el,
+                    bw_az_deg=bw_az, bw_el_deg=bw_el,
+                    tx_power_w=self.tx_power_w,
+                    array_directivity_db=self.array.directivity_db,
+                    system_loss_db=3.0,
+                    n_elem=self.n_elem,
+                )
+                if clutter is not None:
+                    self._buf_rx_signal += clutter
 
             if self._buf_cpi is not None:
                 # Pre-allocated mode: store full CPI for batched processing

@@ -1,5 +1,6 @@
 # FluxPhased Physical Simulation Parameters
 # All values match GPU module defaults as of 2026-05-13
+# Updated 2026-06-25: realistic 3D geometry, atmosphere, clutter, horizon, PN guidance
 
 array:
   rows: 25
@@ -15,12 +16,33 @@ rf:
   system_loss_db: 3.0   # system losses (dB)
 
 cpi:
-  prf: 10.0e3        # pulse repetition frequency (Hz)
+  # PRF lowered from 10 kHz to 8 kHz:
+  #   R_unambig = c/(2*PRF) = 18.75 km  (safe for 15 km target distance)
+  #   v_unambig = lambda*PRF/2 = 120 m/s (sufficient for ground/slow targets;
+  #               missile closing velocity handled by staggered PRF below)
+  prf: 8.0e3
   pulses_per_cpi: 32  # pulses per coherent processing interval
+  # Staggered PRF set for range/Doppler ambiguity resolution (realistic search radar).
+  # The simulation uses the base prf; stagger values are exposed for future
+  # ambiguity-resolution extensions and for documentation of intended behaviour.
+  prf_stagger_hz: [8.0e3, 9.0e3, 11.0e3]
+
+# Radar platform geometry (NEW: 3D geometry)
+radar:
+  # Radar antenna height above local ground/sea level (m).
+  #   shipborne AESA:  10–30 m
+  #   ground-based:     5–20 m
+  # Randomised per reset within [altitude_min_m, altitude_max_m].
+  altitude_min_m: 5.0
+  altitude_max_m: 25.0
+  # Ground vehicles stay on the surface (no vertical motion); z is fixed at reset.
 
 missile:
   speed_ms: 244.4           # cruise speed (m/s) = 880 km/h
-  kill_radius_m: 500.0      # lethal radius (m)
+  # Lethal radius reduced from 500 m to 100 m: blast-fragmentation warhead
+  # effective radius against exposed radar array (typical anti-radar missile).
+  # 500 m previously reflected EMP/RF damage; kinetic+blast is ~30–150 m.
+  kill_radius_m: 100.0
   rcs_dbsm: 10.0            # average RCS (dBsm)
   rcs_nose_dbsm: -5.0       # nose-on RCS (dBsm)
   rcs_side_dbsm: 12.0       # broadside RCS (dBsm)
@@ -28,6 +50,57 @@ missile:
   swerling_model: 3          # Swerling fluctuation model (0-4)
   red_launch_pos: [0.0, -10000.0]
   blue_launch_pos: [0.0, 10000.0]
+  # Cruise altitude (m) — typical sea-skimming / terrain-following: 30–300 m.
+  cruise_altitude_m: 100.0
+  # Terminal dive geometry: when within terminal_range_m of target, the missile
+  # transitions from level cruise to a fixed-angle dive toward the target.
+  terminal_range_m: 2000.0
+  terminal_dive_angle_deg: 25.0   # dive angle below horizontal
+  # Proportional navigation (PN) guidance parameters (replaces pure-pursuit).
+  pn_gain: 3.0              # navigation constant N (typical: 3–5)
+  max_overload_g: 5.0       # max lateral acceleration in g (cruise missile ~3–5 g)
+
+# Atmospheric propagation (NEW) — ITU-R P.838 rain + clear-air gaseous
+atmosphere:
+  enabled: true
+  # Rain rate (mm/h). 0 = no rain. Light rain 1-5, moderate 5-25, heavy >25.
+  rain_rate_mmh: 5.0
+  # ITU-R P.838 coefficients for X-band (~10 GHz), vertical polarisation.
+  # k, alpha such that gamma_R = k * R^alpha  (dB/km)
+  rain_k: 0.0090       # vertical pol coefficient at 10 GHz
+  rain_alpha: 1.27     # vertical pol exponent at 10 GHz
+  # Clear-air gaseous attenuation (O2 + H2O vapour) at X-band, sea level.
+  # ~0.01 dB/km at 10 GHz, dry air; increases with humidity.
+  clear_air_db_per_km: 0.012
+  # Cloud liquid-water attenuation: ~0.5 * f(GHz)^2 * M / (1 + f^2/Ze)
+  # Simplified: linear coefficient (dB/km per g/m^3) at X-band
+  cloud_atten_db_per_km_per_gm3: 0.39
+  cloud_liquid_density_gm3: 0.0   # 0 = no cloud; typical cloud 0.1–0.5 g/m^3
+
+# Radar horizon / line-of-sight (NEW)
+horizon:
+  enabled: true
+  # Effective earth radius factor (4/3 standard atmosphere refraction)
+  refraction_factor: 1.3333   # 4/3
+  earth_radius_m: 6371000.0   # true earth radius (m)
+  # Beyond-horizon additional loss (dB) — geometric shadowing approximation.
+  # Real beyond-horizon propagation is via diffraction (30-60 dB loss typical).
+  mask_loss_db: 40.0
+
+# Ground/sea clutter (NEW) — gamma backscatter model
+clutter:
+  enabled: true
+  # Backscatter model: "gamma" (ground), "git" (sea), "none"
+  model: "gamma"
+  # Gamma-model reference backscatter coefficient (dB).
+  #   ground (rural):    -15 dB
+  #   sea state 3:       -25 dB
+  #   sea state 5:       -20 dB
+  #   urban:             -10 dB
+  gamma_db: -15.0
+  # Internal clutter spectral spread (m/s) — wind motion of scatterers.
+  # Produces a Gaussian Doppler spread around zero Hz.
+  velocity_spread_ms: 3.0
 
 battlefield:
   map_size: [20000.0, 20000.0]  # 20km x 20km

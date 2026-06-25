@@ -59,13 +59,24 @@ class VecChannel:
 
     Pre-allocates output buffer; applies delay/Doppler/gain via batched Warp kernel.
     Noise generated via torch.randn directly on GPU.
+
+    Realistic extensions (added 2026-06-25):
+      - Atmospheric attenuation (ITU-R P.838 rain + clear-air + cloud)
+      - Radar horizon / LOS (4/3 earth refraction, beyond-horizon mask loss)
+      - Ground/sea clutter (gamma backscatter model, beam-limited cell)
     """
+
+    # Earth radius (m); used for LOS computation when horizon_config.enabled
+    EARTH_RADIUS_M = 6371000.0
 
     def __init__(
         self, fc: float = 10e9, bandwidth: float = 200e6,
         num_envs: int = 10, n_radars: int = 4,
         n_elem: int = 625, n_samples: int = 20000,
         noise_figure_db: float = 5.0, device: str = "cuda",
+        atmosphere_config: dict = None,
+        horizon_config: dict = None,
+        clutter_config: dict = None,
     ):
         self.fc = fc
         self.bandwidth = bandwidth
@@ -76,6 +87,31 @@ class VecChannel:
         self.n_elem = n_elem
         self.n_samples = n_samples
         self.device = device
+
+        # --- Atmospheric / horizon / clutter config (NEW) ---
+        ac = atmosphere_config or {}
+        self.atmos_enabled = bool(ac.get('enabled', False))
+        self.rain_rate_mmh = float(ac.get('rain_rate_mmh', 0.0))
+        self.rain_k = float(ac.get('rain_k', 0.0090))
+        self.rain_alpha = float(ac.get('rain_alpha', 1.27))
+        self.clear_air_db_per_km = float(ac.get('clear_air_db_per_km', 0.0))
+        self.cloud_atten_coeff = float(ac.get('cloud_atten_db_per_km_per_gm3', 0.39))
+        self.cloud_liquid_density = float(ac.get('cloud_liquid_density_gm3', 0.0))
+        # Precompute total rain attenuation per km (dB/km) for current rain rate
+        self._rain_atten_db_per_km = self._compute_rain_atten_per_km()
+
+        hc = horizon_config or {}
+        self.horizon_enabled = bool(hc.get('enabled', False))
+        self.refraction_factor = float(hc.get('refraction_factor', 4.0/3.0))
+        self.earth_radius_eff_m = self.EARTH_RADIUS_M * self.refraction_factor
+        self.mask_loss_db = float(hc.get('mask_loss_db', 40.0))
+
+        cc = clutter_config or {}
+        self.clutter_enabled = bool(cc.get('enabled', False))
+        self.clutter_model = str(cc.get('model', 'none'))
+        self.clutter_gamma_db = float(cc.get('gamma_db', -15.0))
+        self.clutter_gamma_linear = 10.0 ** (self.clutter_gamma_db / 10.0)
+        self.clutter_velocity_spread_ms = float(cc.get('velocity_spread_ms', 0.0))
 
         noise_power_dbm = (
             10 * np.log10(1.380649e-23 * 290 * 1000)
@@ -95,6 +131,62 @@ class VecChannel:
             ER * n_elem, 2 * n_samples, dtype=torch.float32,
             device=torch.device(device),
         )
+
+    def _compute_rain_atten_per_km(self) -> float:
+        """ITU-R P.838: gamma_R = k * R^alpha  (dB/km) for current rain rate."""
+        if self.rain_rate_mmh <= 0.0:
+            return 0.0
+        return self.rain_k * (self.rain_rate_mmh ** self.rain_alpha)
+
+    def _atmos_loss_db_per_km(self) -> float:
+        """Total atmospheric attenuation (dB/km): rain + clear-air + cloud."""
+        if not self.atmos_enabled:
+            return 0.0
+        return (
+            self._rain_atten_db_per_km
+            + self.clear_air_db_per_km
+            + self.cloud_atten_coeff * self.cloud_liquid_density
+        )
+
+    def _horizon_loss_db(self, distance_m: torch.Tensor,
+                          h_tx_m: torch.Tensor, h_rx_m: torch.Tensor) -> torch.Tensor:
+        """Beyond-horizon additional loss (dB) using 4/3-earth model.
+
+        Radar LOS distance: R_los = sqrt(2 * R_eff * (h_tx + h_rx))
+        For R > R_los, apply mask_loss_db (diffraction shadow approximation).
+
+        Args:
+            distance_m: [...] path distance (m)
+            h_tx_m:     [...] transmitter altitude (m, above ground)
+            h_rx_m:     [...] receiver/target altitude (m, above ground)
+        Returns:
+            [...] additional path loss (dB), 0 within LOS
+        """
+        if not self.horizon_enabled:
+            return torch.zeros_like(distance_m)
+        # Avoid zero/negative altitudes
+        h_sum = (h_tx_m + h_rx_m).clamp(min=0.1)
+        r_los = torch.sqrt(2.0 * self.earth_radius_eff_m * h_sum)  # [m]
+        beyond = distance_m > r_los
+        return torch.where(
+            beyond,
+            torch.full_like(distance_m, self.mask_loss_db),
+            torch.zeros_like(distance_m),
+        )
+
+    def _atmos_loss_db(self, distance_m: torch.Tensor, two_way: bool) -> torch.Tensor:
+        """Atmospheric path loss (dB) over given distance.
+
+        Args:
+            distance_m: [...] path distance (m)
+            two_way:     True for monostatic radar (round trip), False for one-way
+        Returns:
+            [...] atmospheric loss (dB)
+        """
+        if not self.atmos_enabled:
+            return torch.zeros_like(distance_m)
+        factor = 2.0 if two_way else 1.0
+        return factor * self._atmos_loss_db_per_km() * (distance_m / 1000.0)
 
     def compute_params_batch(
         self, radar_pos: torch.Tensor, radar_vel: torch.Tensor,
@@ -187,6 +279,15 @@ class VecChannel:
             - 40.0 * torch.log10(distance)                  # R⁴ term
             - system_loss_db                                # Lsys
         )
+
+        # --- NEW: realistic atmospheric + horizon losses ---
+        # Atmospheric attenuation: two-way (round-trip monostatic)
+        rx_power_dbm = rx_power_dbm - self._atmos_loss_db(distance, two_way=True)
+        # Radar horizon (4/3-earth LOS): radar altitude vs target altitude
+        h_tx = radar_pos[..., 2]                            # [E, R]
+        h_rx = tgt_pos[..., 2].unsqueeze(1).expand_as(distance)  # [E, R]
+        rx_power_dbm = rx_power_dbm - self._horizon_loss_db(distance, h_tx, h_rx)
+
         rx_power_w = 10.0 ** ((rx_power_dbm - 30.0) / 10.0)
         # Per-element voltage gain for ELDA: sqrt(Pr_beam / N_elem)
         gain_linear = torch.sqrt((rx_power_w / n_elem).clamp(min=0.0))
@@ -263,6 +364,134 @@ class VecChannel:
         noise_view[..., 0].normal_()
         noise_view[..., 1].normal_()
         noise_view.mul_(self.noise_std)
+
+    def generate_clutter(
+        self,
+        radar_pos: torch.Tensor,
+        target_pos: torch.Tensor,
+        beam_az_deg: torch.Tensor,
+        beam_el_deg: torch.Tensor,
+        bw_az_deg: float,
+        bw_el_deg: float,
+        tx_power_w: float,
+        array_directivity_db: float,
+        system_loss_db: float,
+        n_elem: int,
+    ) -> torch.Tensor:
+        """Generate ground/sea clutter signal for monostatic radar.
+
+        Models clutter as beam-limited return from the surface using the
+        gamma backscatter model:
+            sigma^0 = gamma * sin(grazing_angle)
+        with resolution cell area:
+            A_res = R^2 * θ_az * θ_el / sin(grazing_angle)
+
+        Clutter return power (two-way radar equation, linear, per element):
+            P_c = (P_t * G^2 * λ^2 * σ^0 * A_res) / ((4π)^3 * R^4 * N_elem)
+
+        Clutter Doppler: wind-induced spectral spread around zero Hz.
+        Modeled as complex Gaussian noise with std = sqrt(P_c / 2), which
+        yields power P_c per complex sample (white noise approximation —
+        ignores range-cell structure but captures noise-floor boost).
+
+        Args:
+            radar_pos:  [E, R, 3] (z = radar altitude above ground)
+            target_pos: [E, 3] (target position; used only to compute LOS range)
+            beam_az_deg: [E, R] mean beam azimuth (degrees)
+            beam_el_deg: [E, R] mean beam elevation (degrees)
+            bw_az_deg, bw_el_deg: 3dB beamwidth (degrees)
+            tx_power_w, array_directivity_db, system_loss_db: scalars
+            n_elem: number of array elements (per-element power division)
+        Returns:
+            clutter_signal: [E, R, N_elem, S] complex64, or None if disabled
+        """
+        if not self.clutter_enabled or self.clutter_model == "none":
+            return None
+
+        dev = torch.device(self.device)
+        E, R = radar_pos.shape[:2]
+        N = n_elem
+        S = self.n_samples
+
+        # Range from radar to target (clutter patches assumed at this range,
+        # along the main beam). For monostatic, two-way distance = 2*R.
+        rel = target_pos.unsqueeze(1) - radar_pos           # [E, R, 3]
+        R_dist = rel.norm(dim=-1).clamp(min=100.0)          # [E, R]
+
+        # Radar altitude above ground (m)
+        h_r = radar_pos[..., 2].clamp(min=0.5)              # [E, R]
+
+        # Grazing angle: arctan(h_r / R_horizontal)
+        # Use slant range as approximation; for low-altitude radars grazing
+        # angles are small (< 10°), which is the realistic clutter regime.
+        R_horiz = torch.sqrt((R_dist ** 2) - h_r ** 2).clamp(min=100.0)
+        grazing_rad = torch.arctan(h_r / R_horiz)            # [E, R]
+        sin_g = torch.sin(grazing_rad).clamp(min=1e-3)       # [E, R]
+
+        # σ^0 (linear) = γ * sin(grazing)  [gamma model]
+        sigma0 = self.clutter_gamma_linear * sin_g           # [E, R]
+
+        # Beam-limited resolution cell area (m²):
+        #   A_res = R^2 * θ_az * θ_el / sin(grazing)
+        # θ_az/θ_el in radians.
+        theta_az = torch.tensor(np.deg2rad(bw_az_deg), device=dev)
+        theta_el = torch.tensor(np.deg2rad(bw_el_deg), device=dev)
+        A_res = (R_dist ** 2) * theta_az * theta_el / sin_g  # [E, R]
+
+        # Clutter RCS (m², linear)
+        sigma_c = sigma0 * A_res                              # [E, R]
+
+        # Two-way radar equation (linear, before per-element division)
+        Pt = float(tx_power_w)
+        G_lin = 10.0 ** (float(array_directivity_db) / 10.0)
+        lambda_m = float(self.wavelength)
+        L_sys_lin = 10.0 ** (system_loss_db / 10.0)
+        denom = ((4.0 * np.pi) ** 3) * (R_dist ** 4)
+        # Avoid divide-by-zero: clamp denom
+        denom = denom.clamp(min=1.0)
+        P_c = (Pt * (G_lin ** 2) * (lambda_m ** 2) * sigma_c) / denom  # [E, R]
+        P_c = P_c / L_sys_lin
+        P_c = P_c.clamp(min=0.0)
+
+        # Per-element clutter power (voltage amplitude per quadrature)
+        P_c_per_elem = P_c / float(N)                        # [E, R]
+        clutter_std = torch.sqrt(P_c_per_elem / 2.0)         # per-quadrature std
+
+        # Generate complex Gaussian clutter noise [E, R, N, S]
+        # Apply wind-induced Doppler spectral spread: shaped by multiplying
+        # in time-domain with a Gaussian-windowed phase ramp centred at 0 Hz.
+        # Approximation: for small velocity_spread, white complex Gaussian
+        # already has a flat Doppler spectrum; we add only the power scaling.
+        clutter = torch.randn(
+            E, R, N, S, dtype=torch.complex64, device=dev,
+        )
+        # Scale: complex noise has total power = 2 * clutter_std^2 = P_c_per_elem.
+        # Multiply both quadratures by clutter_std so per-quadrature var = std^2.
+        scale = (clutter_std * 1.4142).unsqueeze(-1).unsqueeze(-1)  # [E, R, 1, 1]
+        clutter = clutter * scale
+
+        # Optional Doppler shaping (Gaussian spectral spread due to wind).
+        # For velocity_spread_ms > 0, convolve each clutter return with a
+        # Gaussian kernel of width = 2*v_spread/λ (Hz). Approximated here
+        # as a per-element low-pass via circular time-domain multiplication.
+        if self.clutter_velocity_spread_ms > 0.0:
+            v_spread = float(self.clutter_velocity_spread_ms)
+            doppler_std_hz = 2.0 * v_spread / lambda_m  # Gaussian σ in Hz
+            # Gaussian spectral shape via FFT-domain filtering (vectorised)
+            f = torch.fft.fftfreq(S, d=1.0/self.fs).to(dev)  # [S] Hz
+            spec_window = torch.exp(-0.5 * (f / doppler_std_hz.clamp(min=1.0)) ** 2)
+            spec_window = spec_window.view(1, 1, 1, S)
+            # Apply in frequency domain
+            clutter_fft = torch.fft.fft(clutter, dim=-1)
+            clutter_fft = clutter_fft * spec_window
+            clutter = torch.fft.ifft(clutter_fft, dim=-1)
+            # Re-normalise power after filtering (preserve total power)
+            cur_pow = (clutter.real ** 2 + clutter.imag ** 2).mean(dim=-1, keepdim=True)
+            target_pow = P_c_per_elem.unsqueeze(-1).unsqueeze(-1)  # [E, R, 1, 1]
+            cur_pow = cur_pow.clamp(min=1e-30)
+            clutter = clutter * torch.sqrt((target_pow / cur_pow).clamp(min=0.0))
+
+        return clutter
 
     def compute_params_one_way(
         self,
@@ -343,6 +572,13 @@ class VecChannel:
             - one_way_pl_db
             - system_loss_db
         )
+
+        # --- NEW: realistic atmospheric + horizon losses (one-way) ---
+        rx_power_dbm = rx_power_dbm - self._atmos_loss_db(distance, two_way=False)
+        h_tx = tx_pos[..., 2]
+        h_rx = rx_pos[..., 2]
+        rx_power_dbm = rx_power_dbm - self._horizon_loss_db(distance, h_tx, h_rx)
+
         rx_power_w = 10.0 ** ((rx_power_dbm - 30.0) / 10.0)
         gain_linear = torch.sqrt(rx_power_w.clamp(min=0.0))
 
